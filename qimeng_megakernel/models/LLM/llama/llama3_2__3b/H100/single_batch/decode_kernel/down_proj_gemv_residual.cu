@@ -1,138 +1,147 @@
-#include "utils.cuh"
+#pragma once
 
-using namespace kittens;
-using namespace megakernel;
-using globals = llama_3b_globals;
+#include "include/gemv/bulk_gemv.cuh"
+#include "instruction_list.cuh"
 
-// split_k=3: segments 3072+3072+2048.  The final segment keeps the
-// 3072-wide pipeline and zeroes its inactive consumer warps.
+// ============================================================================
+// down_proj_gemv_residual.cu: Hopper deterministic 4-way FP32
+// Split-K DownProj bulk GEMV + fixed-order residual commit for Llama-3.2-3B.
+//
+// Zero BF16 atomicAdd: each split writes disjoint FP32 partials to
+// `down_partials[split, row]`; the last arriving split (detected via
+// `atom.acq_rel.gpu.global.inc.u32` wrapping 3 -> 0) reduces `p0+p1+p2+p3`
+// in fixed order, adds the residual, and publishes committed tiles to slot 0.
+// ============================================================================
 
-template <typename Config, typename Globals>
-struct downproj {
-    static constexpr int opcode = OPCODE_DOWN_PROJ_RESIDUAL;
-    static constexpr int prev_opcode = OPCODE_RMS_UPGATE_SILU;
-    // Python: [opcode, layer_idx, tile_M_idx, tile_N_start_idx, tile_N_end_idx, split_K_idx, ...]
-    struct parsed_instruction {
-        int layer, start_block_idx, end_block_idx, split_K_idx,
-            start_reduction_col, iters;
-        __device__ inline parsed_instruction(typename Config::instruction_t &instruction) {
-            layer = instruction[1];
-            start_block_idx = instruction[3];
-            end_block_idx = instruction[4];
-            split_K_idx = instruction[5];
-            start_reduction_col =
-                split_K_idx * LLAMA_3B_DOWNPROJ_SPLIT_K_GRANULARITY;
-            iters = end_block_idx - start_block_idx;
-        }
-        __device__ inline parsed_instruction(megakernel::state<Config> &s)
-            : parsed_instruction(s.instruction()) {}
+namespace llama3b {
+
+template <class Config, class Step>
+struct DownProjOp {
+    static constexpr int opcode = DownProj;
+    static constexpr bool publishes_barrier = false;
+
+    static constexpr int kStageBytes = kTile * kDownSplitK * sizeof(bf16);  // 64 KiB
+
+    struct alignas(128) scratchpad {
+        alignas(128) unsigned char stages[2 * kStageBytes];
+        alignas(16) bf16 act_bf16[kDownSplitK];
+        unsigned arrived;
+        qimeng_megakernel::hopper::gemv::UnhintedBulkTiles<kStageBytes> buf;
     };
 
-    struct pipeline_specifics {
-        __device__ static inline void load_iter(megakernel::state<Config> &s, const globals &g,
-                                                parsed_instruction &inst, int iter, int col_idx,
-                                                kittens::st_bf<16, 512> &weight_chunk,
-                                                kittens::semaphore &sem) {
-            kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                weight_chunk, g.down_weights,
-                coord<>{inst.layer,
-                        (inst.start_block_idx + iter) * Globals::matvec_block_size,
-                        inst.start_reduction_col + 512 * col_idx},
-                sem);
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+using qimeng_megakernel::hopper::gemv::UnhintedBulkTiles;
+        using qimeng_megakernel::hopper::gemv::dot_bf16_smem;
+        using qimeng_megakernel::hopper::gemv::load_vec_bf16_smem;
+
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
+
+        // Slot 1: Parse & bounds validation.
+        // [opcode, layer, tile_M, tile_N_start, tile_N_end, split_K_idx, reduction_group_idx, ...]
+        const int layer = ins[1];
+        const int begin = ins[3];
+        const int end = ins[4];
+        const int split = ins[5];
+        const int group_slot = 1 + ins[6];
+        if (unsigned(layer) >= unsigned(kLayers) || ins[2] != 0 ||
+            begin < 0 || end < begin || end > kHidden / kTile ||
+            unsigned(split) >= unsigned(kDownSplits) ||
+            group_slot < 1 || group_slot >= kBarrierSlots) {
+            asm volatile("trap;");
         }
-        __device__ static inline void store(megakernel::state<Config> &s, const globals &g,
-                                            parsed_instruction &inst, int output_idx, int output_stage) {
-            int block_idx = inst.start_block_idx + output_idx;
-            uint8_t *output_scratch_start = pipeline::get_output_start(s, output_stage);
-            kittens::sv_bf<16> &output_smem_bf =
-                *reinterpret_cast<kittens::sv_bf<16> *>(output_scratch_start);
-            kittens::rv_fl<16> output_rv;
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(output_scratch_start, output_rv);
-            kittens::warp::sync();
-            kittens::warp::store(output_smem_bf, output_rv);
-            kittens::warp::sync();
-            if (kittens::warp::laneid() == 0) {
-                kittens::tma::store_add_async<cache_policy::EVICT_LAST>(
-                    g.hidden_states, output_smem_bf, {block_idx});
-                kittens::tma::store_async_read_wait();
+        const int num_tiles = end - begin;
+        const size_t k_offset = size_t(split) * kDownSplitK;
+        const bf16 *layer_weights =
+            g.down_weights.raw_ptr + size_t(layer) * kHidden * kIntermediate + k_offset;
+
+        auto load_tile = [&](int stage, int tile_idx) {
+            if (threadIdx.x != 0) {
+                return;
             }
-            kittens::warp::sync();
-        }
-    };
+            const bf16 *row_base =
+                layer_weights + size_t(begin + tile_idx) * kTile * kIntermediate;
+#pragma unroll
+            for (int r = 0; r < kTile; ++r) {
+                sp.buf.copy(sp.stages, stage, r * kDownSplitK,
+                            row_base + size_t(r) * kIntermediate, kDownSplitK);
+            }
+            sp.buf.expect(stage, kTile * kDownSplitK);
+        };
 
-    using pipeline = matvec_pipeline_3072<Config, Globals, parsed_instruction, pipeline_specifics>;
+        // Slot 2: Pre-wait tile-0 weight prefetch + UpGate bucket wait.
+        sp.buf.init();
+        if (num_tiles > 0) {
+            load_tile(0, 0);
+        }
+        megakernel::await_count(
+            g.counter(layer, BARRIER_ROW(UpGate), split), kUpGateBucketTiles);
 
-    struct controller {
-        static __device__ int release_lid(const Globals &g,
-                                          typename Config::instruction_t &instruction, int &query) {
-            return pipeline::release_lid(g, instruction, query);
-        }
-        static __device__ int init_semaphores(const Globals &g, megakernel::state<Config> &s) {
-            return pipeline::init_semaphores(s);
-        }
-    };
-    struct loader {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::loader_loop(s, g);
-        }
-    };
-    struct launcher {
-        static __device__ void run(const globals &g, megakernel::state<Config> &s) {
-            if (kittens::laneid() == 0) {
-#ifdef KITTENS_BLACKWELL
-                s.wait_tensor_ready();
-                arrive(s.tensor_finished, Config::NUM_CONSUMER_WARPS);
-#endif
+        // Slot 3: Cooperative load of this split's 2048-elem SiLU activation slice.
+        load_vec_bf16_smem<kDownSplitK, Config::NUM_THREADS>(
+            sp.act_bf16, g.silu_out.raw_ptr + k_offset);
+        __syncthreads();
+
+        // Slot 4 & 5a: Double-buffered cp.async.bulk GEMV -> disjoint FP32 partials.
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        float *partial_dst = g.down_partials.raw_ptr + size_t(split) * kHidden;
+
+        for (int tile = 0; tile < num_tiles; ++tile) {
+            const int stage = tile & 1;
+            const int phase = (tile >> 1) & 1;
+
+            if (tile + 1 < num_tiles) {
+                load_tile((tile + 1) & 1, tile + 1);
+            }
+
+            sp.buf.wait(stage, phase);
+            const bf16 *tile_w = UnhintedBulkTiles<kStageBytes>::stage_ptr(sp.stages, stage);
+            const float value = dot_bf16_smem<kDownSplitK>(
+                sp.act_bf16, tile_w + size_t(warp) * kDownSplitK);
+            if (lane == 0) {
+                partial_dst[(begin + tile) * kTile + warp] = value;
+            }
+            if (tile + 1 < num_tiles) {
+                __syncthreads();
             }
         }
-    };
-    struct consumer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            using sv_t = kittens::sv_bf<pipeline::REDUCTION_DIM_PER_WARP>;
-            using rv_t = kittens::rv_fl<pipeline::REDUCTION_DIM_PER_WARP>;
-            parsed_instruction inst{s};
-            if (kittens::laneid() == 0 && kittens::warpid() == 0) {
-                int activation_page = pipeline::get_activation_page(s);
-                s.wait_page_ready(activation_page);
-                megakernel::mk_barrier_wait(
-                    (volatile int32_t *)&g.Bar[{inst.layer,
-                                                BARRIER_ROW(prev_opcode),
-                                                inst.split_K_idx}],
-                    LLAMA_3B_UPGATE_BUCKET_EXPECTED(inst.split_K_idx));
+
+        // Slot 5b & 6: Last-arriving split reduces all 4 FP32 partials in fixed order,
+        // commits residual into hidden_states, and publishes committed tiles to slot 0.
+        if (num_tiles > 0) {
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                unsigned arrived = 0;
+                unsigned *counter = g.counter(layer, BARRIER_ROW(opcode), group_slot);
+                asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;"
+                             : "=r"(arrived) : "l"(counter), "r"(kDownSplits - 1) : "memory");
+                sp.arrived = arrived;
             }
-            kittens::group<Config::NUM_CONSUMER_WARPS>::sync(4);
-            sv_t &activations_smem =
-                reinterpret_cast<sv_t *>(&pipeline::get_activations(s))[kittens::warpid()];
-            // The final 2048-element segment is valid only for warps 0..15;
-            // later warps contribute zero without issuing an out-of-bounds load.
-            if (inst.split_K_idx == 2 && kittens::warpid() >= 16) {
-                for (int i = 0; i < pipeline::REDUCTION_DIM_PER_WARP; i++) {
-                    activations_smem[i] = kittens::bf16(0.0f);
+            __syncthreads();
+
+            if (sp.arrived == unsigned(kDownSplits - 1)) {
+                const int start_row = begin * kTile;
+                const int total_rows = num_tiles * kTile;
+                for (int off = threadIdx.x; off < total_rows; off += Config::NUM_THREADS) {
+                    const int row = start_row + off;
+                    float sum = g.down_partials.raw_ptr[size_t(0) * kHidden + row] +
+                                g.down_partials.raw_ptr[size_t(1) * kHidden + row];
+                    sum += g.down_partials.raw_ptr[size_t(2) * kHidden + row];
+                    sum += g.down_partials.raw_ptr[size_t(3) * kHidden + row];
+                    const bf16 prev = g.hidden_states.raw_ptr[row];
+                    g.hidden_states.raw_ptr[row] =
+                        __float2bfloat16_rn(__bfloat162float(prev) + sum);
                 }
-            } else {
-                int my_start = inst.start_reduction_col + kittens::warpid() * pipeline::REDUCTION_DIM_PER_WARP;
-                kittens::warp::load(activations_smem, g.silu_out, coord<>{my_start});
-            }
-            kittens::warp::sync();
-            rv_t activations_vec;
-            kittens::warp::load(activations_vec, activations_smem);
-            kittens::warp::sync();
-            s.warp_finish_page(pipeline::get_activation_page(s), 1);
-            pipeline::consumer_loop(s, g, activations_vec);
-        }
-    };
-    struct storer {
-        static __device__ void run(const globals &g, megakernel::state<Config> &s) {
-            pipeline::storer_loop(s, g);
-            kittens::warp::sync();
-            if (kittens::laneid() == 0) {
-                parsed_instruction inst{s};
-                kittens::tma::store_async_wait();
-                asm volatile("fence.proxy.async.global;" ::: "memory");
-                atomicAdd(&g.Bar[{inst.layer, BARRIER_ROW(opcode), 0}],
-                          inst.iters);
+                megakernel::publish_count(
+                    g.counter(layer, BARRIER_ROW(opcode), 0), num_tiles);
             }
         }
-    };
+
+        // Mandatory mbarrier invalidation on ALL exit paths.
+        sp.buf.inval();
+        return 0;
+    }
 };
+
+}  // namespace llama3b

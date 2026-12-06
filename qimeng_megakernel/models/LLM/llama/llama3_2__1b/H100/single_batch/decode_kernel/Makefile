@@ -1,61 +1,75 @@
-# Llama-3.2-1B H100 single-batch MegaKernel build.
-#   conda activate qimeng_megakernel
+# Llama-3.2-1B H100 single-batch decode kernel
+#
+# Usage:
+#   eval "$(conda shell.bash hook)" && conda activate qimeng_megakernel
 #   make
-# QIMENG_ROOT is seven levels above this directory.
-#   decode_kernel -> single_batch -> H100 -> llama3_2__1b -> llama -> LLM -> models -> qimeng_megakernel
-# Keep this file byte-identical in the model and verifier trees.
-# Source identity check: verifier/.../single_batch/pyvm_to_megakernel/test_kernel_source_identity.py
+#   make build-watchdog   # enables debug barrier/mbarrier timeout traps (-UNDEBUG)
 
+ifdef CUDA_HOME
+NVCC ?= $(CUDA_HOME)/bin/nvcc
+else
 NVCC ?= nvcc
+endif
 PYTHON ?= python3
-PYTHON_CONFIG ?= $(shell $(PYTHON) -c "import sys; from pathlib import Path; print(Path(sys.executable).with_name('python3-config'))")
+QIMENG_PYTHON ?= $(PYTHON)
+MK_INCLUDE_DIR ?= $(shell $(QIMENG_PYTHON) -c "import pathlib; p=pathlib.Path('.').resolve(); h=[d/'include' for d in (p,*p.parents) if (d/'include'/'megakernel'/'common'/'barrier.cuh').is_file()]; print(h[0] if h else pathlib.Path(__import__('qimeng_megakernel').__file__).resolve().parent/'include')")
+CONDA_ENV ?= qimeng_megakernel
 
 ifndef GPU
-GPU=H100
+GPU := H100
 endif
 
-ifndef THUNDERKITTENS_ROOT
-# The model and verifier copies have the same depth from the package root.
-QIMENG_ROOT ?= ../../../../../../..
-THUNDERKITTENS_ROOT := $(QIMENG_ROOT)/third_party/ThunderKittens
-endif
-
-ifndef MEGAKERNELS_ROOT
-MEGAKERNELS_ROOT := .
-endif
-
-ifndef PYTHON_VERSION
-PYTHON_VERSION := $(shell $(PYTHON) -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
+ifeq ($(GPU),H100)
+  GPU_FLAGS := -arch=sm_90a
+else
+  $(error Unsupported GPU=$(GPU); expected H100)
 endif
 
 MK_MODULE_NAME ?= qimeng_llama3_2_1b_h100_single_batch_kernel
-EXT_SUFFIX := $(shell $(PYTHON_CONFIG) --extension-suffix)
-TARGET=$(MK_MODULE_NAME)$(EXT_SUFFIX)
-SRC=mk.cu
+EXT_SUFFIX := $(shell $(QIMENG_PYTHON) -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
+TARGET := $(MK_MODULE_NAME)$(EXT_SUFFIX)
+SRC := mk.cu
 
-NVCCFLAGS=-DNDEBUG -DMK_MODULE_NAME=$(MK_MODULE_NAME) -Xcompiler=-fPIE --expt-extended-lambda --expt-relaxed-constexpr -Xcompiler=-Wno-psabi -Xcompiler=-fno-strict-aliasing --use_fast_math -forward-unknown-to-host-compiler -O3 -Xnvlink=--verbose -Xptxas=--verbose -Xptxas=--warn-on-spills -Xptxas=-O3 -std=c++20 -x cu -lrt -lpthread -ldl -lcuda -lcudadevrt -lcudart_static -lcublas -lineinfo
-NVCCFLAGS+= -I$(THUNDERKITTENS_ROOT)/include -I$(MEGAKERNELS_ROOT)/include $(shell $(PYTHON) -m pybind11 --includes) $(shell $(PYTHON_CONFIG) --ldflags) -shared -fPIC -lpython$(PYTHON_VERSION)
+# Resolve repository root (8 levels up).
+QIMENG_ROOT ?= ../../../../../../../..
+QIMENG_PKG_ROOT ?= $(QIMENG_ROOT)/qimeng_megakernel
+SPLITKV_POLICY ?= $(QIMENG_PKG_ROOT)/models/LLM/llama/llama3_2__1b/H100/single_batch/decode_schedule/model_config.py
+POLICY_FLAGS := $(shell $(QIMENG_PYTHON) $(SPLITKV_POLICY))
 
-ifeq ($(GPU),4090)
-NVCCFLAGS+= -DKITTENS_4090 -arch=sm_89
-else ifeq ($(GPU),A100)
-NVCCFLAGS+= -DKITTENS_A100 -arch=sm_80
-else ifeq ($(GPU),H100)
-NVCCFLAGS+= -DKITTENS_HOPPER -arch=sm_90a
-else
-NVCCFLAGS+= -DKITTENS_HOPPER -DKITTENS_BLACKWELL -arch=sm_100a
-endif
+PY_INC := $(shell $(QIMENG_PYTHON) -c "import sysconfig; print('-I' + sysconfig.get_path('include'))")
+PYBIND_INC := $(shell $(QIMENG_PYTHON) -c "import pybind11; print('-I' + pybind11.get_include())" 2>/dev/null || true)
+TORCH_INC := $(shell $(QIMENG_PYTHON) -c "import torch.utils.cpp_extension as e; print(' '.join('-I' + p for p in e.include_paths()))")
+TORCH_LIB := $(shell $(QIMENG_PYTHON) -c "import torch.utils.cpp_extension as e; print(' '.join('-L' + p for p in e.library_paths()))")
+TORCH_RPATH := $(shell $(QIMENG_PYTHON) -c "import torch.utils.cpp_extension as e; print(' '.join('-Xlinker=-rpath,' + p for p in e.library_paths()))")
+TORCH_ABI := $(shell $(QIMENG_PYTHON) -c "import torch; print(int(torch._C._GLIBCXX_USE_CXX11_ABI))")
+PY_LDFLAGS := $(shell $(QIMENG_PYTHON) -c "import sysconfig; print('-L' + (sysconfig.get_config_var('LIBDIR') or '') + ' ' + (sysconfig.get_config_var('LIBS') or ''))")
 
-# Release builds use -DNDEBUG and compile the pure-spin barrier/semaphore path
-# without timeout diagnostics. Enable the watchdog with:
-#     make clean && make NVCCFLAGS_EXTRA=-UNDEBUG
-# The trailing -U overrides -DNDEBUG for this diagnostic build.
-NVCCFLAGS+= $(NVCCFLAGS_EXTRA)
+# SM90 CUDA/PTX + pybind11 + torch headers.
+NVCCFLAGS := -O3 -std=c++20 $(GPU_FLAGS) -DNDEBUG \
+    --use_fast_math --expt-extended-lambda --expt-relaxed-constexpr \
+    -Xcompiler=-fPIC -Xcompiler=-Wno-psabi -Xcompiler=-fno-strict-aliasing \
+    -Xptxas=--verbose -Xptxas=--warn-on-spills -Xptxas=-O3 \
+    -diag-suppress=3189 -lineinfo -shared \
+    -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_ABI) -DMK_MODULE_NAME=$(MK_MODULE_NAME) $(POLICY_FLAGS) \
+    -I. -Iinclude -I$(MK_INCLUDE_DIR) $(PY_INC) $(PYBIND_INC) $(TORCH_INC) \
+    $(TORCH_LIB) $(TORCH_RPATH) $(PY_LDFLAGS) \
+    -ltorch_python -ltorch_cpu -ltorch_cuda -lc10 -lc10_cuda -lcuda
+
+DEPS := Makefile $(wildcard *.cu *.cuh include/*.cuh include/*/*.cuh) $(SPLITKV_POLICY) \
+    $(wildcard $(MK_INCLUDE_DIR)/megakernel/*/*.cuh)
+
+.PHONY: all clean build-with-env build-watchdog
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
-	$(NVCC) $(SRC) $(NVCCFLAGS) -o $@
+$(TARGET): $(SRC) $(DEPS)
+	$(NVCC) $(NVCCFLAGS) $(NVCCFLAGS_EXTRA) $(SRC) -o $@
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(MK_MODULE_NAME)*.so
+
+build-with-env:
+	bash -c 'eval "$$(conda shell.bash hook)" && conda activate $(CONDA_ENV) && $(MAKE) all'
+
+build-watchdog:
+	$(MAKE) -B NVCCFLAGS_EXTRA="$(NVCCFLAGS_EXTRA) -UNDEBUG" all

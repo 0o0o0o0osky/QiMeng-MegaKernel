@@ -1,7 +1,7 @@
 """
 Fused decode operations for Qwen3-0.6B H100.
 
-This mirrors the A100 Python fused reference split:
+Fused operation split:
 1. RMS(hidden_states) -> QKV GEMV -> qkv_raw
 2. Q/K norm + RoPE + cache write
 3. Attention

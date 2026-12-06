@@ -1,11 +1,12 @@
-"""Scheduler for Qwen2.5 3B decode. Copy from LLaMA 3B; attention per-Q-head; downproj 6 segments."""
+"""Instruction scheduling for the Qwen2.5 3B H100 single-batch route."""
 from dataclasses import dataclass, fields
+from functools import lru_cache
 
 import torch
 
 from qimeng_megakernel.models.instruction import Instruction
 from ..globs import Globals
-from ..model_config import Qwen2Config
+from ..model_config import MAX_PARTIALS, Qwen2Config, select_num_partials
 from .instruction_defs import (
     RMS_QKVProj_GEMV_RoPE,
     DecodeAttentionSplitKV,
@@ -15,17 +16,14 @@ from .instruction_defs import (
     DownProj_GEMV_Residual,
     RMS_LMHead_GEMV,
     TILE_N_GRANULARITY,
-    SPLIT_K_GRANULARITY,
-    NUM_DOWNPROJ_SPLIT_K,
-    DOWNPROJ_BARRIER_COUNT,
-    DOWNPROJ_SPLIT_K_SIZES,
-    UPGATE_BLOCKS_PER_SIGNAL_BUCKET,
+    EXPECTED_DOWNPROJ_ARRIVALS,
 )
 
 INTS_PER_INSTRUCTION = 32
 ATTN_REDUCTION_SIZE = Qwen2Config.attn_reduction_size
 MAX_TILE_BLOCKS_PER_INSTRUCTION = INTS_PER_INSTRUCTION - 6
-MAX_REDUCTION_LIST = INTS_PER_INSTRUCTION - 5
+# Five prefix words and two reduction-output fields flank the list.
+MAX_REDUCTION_LIST = INTS_PER_INSTRUCTION - 7
 
 
 @dataclass
@@ -44,6 +42,8 @@ def _ceil_div(a: int, b: int) -> int:
 
 
 def _get_device(globs: Globals) -> torch.device:
+    if isinstance(globs.hidden_states, torch.Tensor):
+        return globs.hidden_states.device
     for field in fields(globs):
         value = getattr(globs, field.name)
         if isinstance(value, torch.Tensor):
@@ -57,16 +57,23 @@ H100_SM_COUNT = 132
 def _get_sm_count(device: torch.device) -> int:
     if device.type != "cuda":
         return 1
-    try:
-        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    except Exception:
-        return 1
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     if sm_count < H100_SM_COUNT:
         raise ValueError(
             f"This schedule targets H100 ({H100_SM_COUNT} SMs). "
             f"Device has {sm_count} SMs, which is fewer than required."
         )
     return min(sm_count, H100_SM_COUNT)
+
+
+def pick_num_partials(sm_count: int, kv_len: int | None = None) -> int:
+    """Select SplitKV fan-out for the current KV length, including the current token."""
+    cap = min(
+        MAX_PARTIALS,
+        max(1, sm_count // Qwen2Config.num_key_value_heads),
+        MAX_REDUCTION_LIST,
+    )
+    return cap if kv_len is None or kv_len <= 0 else min(cap, select_num_partials(kv_len))
 
 
 def _serialize_and_pad(instruction: Instruction) -> list[int]:
@@ -79,21 +86,24 @@ def _serialize_and_pad(instruction: Instruction) -> list[int]:
 def tensorize_instructions(
     globs: Globals, instruction_queues: list[list[Instruction]]
 ) -> torch.Tensor:
+    globs.instructions = _tensorize_queues(instruction_queues, _get_device(globs))
+    return globs.instructions
+
+
+def _tensorize_queues(
+    instruction_queues: list[list[Instruction]], device: torch.device
+) -> torch.Tensor:
     num_sms = len(instruction_queues)
     max_queue_len = max((len(queue) for queue in instruction_queues), default=0)
-    for queue in instruction_queues:
-        queue.extend([NoOp()] * (max_queue_len - len(queue)))
-
-    flattened = []
+    noop = _serialize_and_pad(NoOp())
+    flattened: list[list[int]] = []
     for queue in instruction_queues:
         flattened.extend(_serialize_and_pad(instruction) for instruction in queue)
+        flattened.extend(noop for _ in range(max_queue_len - len(queue)))
 
-    device = _get_device(globs)
-    serialized = torch.tensor(flattened, dtype=torch.int32, device=device).view(
+    return torch.tensor(flattened, dtype=torch.int32, device=device).view(
         num_sms, -1, INTS_PER_INSTRUCTION
     )
-    globs.instructions = serialized
-    return serialized
 
 
 def _chunk_list(items: list[int], chunk_size: int) -> list[list[int]]:
@@ -146,14 +156,14 @@ def schedule_qkvproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
 def schedule_attention_split_kv(
     layer_idx: int, num_partials: int
 ) -> list[Instruction]:
-    """Emit SplitKV instructions: one per (Q head, partial). Same layout as LLaMA 3B."""
+    """Emit one instruction per KV head and partial."""
     instructions: list[Instruction] = []
-    for attention_head_idx in range(Qwen2Config.num_attention_heads):
+    for kv_head_idx in range(Qwen2Config.num_key_value_heads):
         for partial_idx in range(num_partials):
             instructions.append(
                 DecodeAttentionSplitKV(
                     layer_idx=layer_idx,
-                    attention_head_idx=attention_head_idx,
+                    kv_head_idx=kv_head_idx,
                     num_partials=num_partials,
                     partial_idx=partial_idx,
                 )
@@ -165,17 +175,16 @@ def schedule_attention_reduction(
     layer_idx: int,
     num_partials: int,
 ) -> list[Instruction]:
-    instructions: list[Instruction] = []
-    for head_start_idx in range(0, Qwen2Config.num_attention_heads, ATTN_REDUCTION_SIZE):
-        instructions.append(
-            DecodeAttentionReduction(
-                layer_idx=layer_idx,
-                head_start_idx=head_start_idx,
-                num_partials=num_partials,
-                reduction_list=list(range(num_partials)),
-            )
+    """One reduction consumes the active partials of four query heads."""
+    return [
+        DecodeAttentionReduction(
+            layer_idx=layer_idx,
+            head_start_idx=head_start_idx,
+            num_partials=num_partials,
+            reduction_list=list(range(num_partials)),
         )
-    return instructions
+        for head_start_idx in range(0, Qwen2Config.num_attention_heads, ATTN_REDUCTION_SIZE)
+    ]
 
 
 def schedule_oproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
@@ -195,13 +204,7 @@ def schedule_oproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
 
 
 def schedule_upgate(layer_idx: int, sm_count: int) -> list[Instruction]:
-    """Distribute output blocks strided across SMs.
-
-    Each SM produces one block for successive split-K buckets, allowing the
-    first bucket to release DownProj after one local output instead of after a
-    contiguous group of SMs completes all of its outputs.  Blocks produced at
-    the same pipeline step also remain contiguous across SMs for weight locality.
-    """
+    """Assign a strided list of 16-row UpGate tiles to each participating SM."""
     instructions: list[Instruction] = []
     num_n_tiles = _ceil_div(Qwen2Config.intermediate_size, TILE_N_GRANULARITY)
     groups = min(num_n_tiles, sm_count)
@@ -218,39 +221,11 @@ def schedule_upgate(layer_idx: int, sm_count: int) -> list[Instruction]:
     return instructions
 
 
-def schedule_downproj(layer_idx: int, sm_count: int) -> list[Instruction]:
-    """Emit six direct BF16 split-K segments.
-
-    Each segment waits on its own UpGate bucket.  Completion remains a single
-    total accounting because the following QKV/LMHead consumes the complete hidden
-    vector, not a segment prefix.
-    """
-    instructions: list[Instruction] = []
-    num_split_k = NUM_DOWNPROJ_SPLIT_K
-    assert tuple(DOWNPROJ_SPLIT_K_SIZES) == (2048, 2048, 2048, 2048, 2048, 768)
-    assert tuple(UPGATE_BLOCKS_PER_SIGNAL_BUCKET) == (128, 128, 128, 128, 128, 48)
-    num_n_tiles = _ceil_div(Qwen2Config.hidden_size, TILE_N_GRANULARITY)
-    sms_per_group = max(1, sm_count // num_split_k)
-    completed_output_tiles = 0
-
-    for split_k_idx in range(num_split_k):
-        group_start_sm = split_k_idx * sms_per_group
-        group_end_sm = min((split_k_idx + 1) * sms_per_group, sm_count) if split_k_idx < num_split_k - 1 else sm_count
-        group_sm_count = max(1, group_end_sm - group_start_sm)
-
-        for seg_start, seg_end in _split_n_tiles(num_n_tiles, group_sm_count):
-            completed_output_tiles += seg_end - seg_start
-            instructions.append(
-                DownProj_GEMV_Residual(
-                    layer_idx=layer_idx,
-                    tile_M_idx=0,
-                    tile_N_start_idx=seg_start,
-                    tile_N_end_idx=seg_end,
-                    split_K_idx=split_k_idx,
-                )
-            )
-    assert completed_output_tiles == DOWNPROJ_BARRIER_COUNT
-    return instructions
+def schedule_downproj(layer_idx: int) -> list[Instruction]:
+    return [
+        DownProj_GEMV_Residual(layer_idx=layer_idx, tile_N_idx=tile)
+        for tile in range(EXPECTED_DOWNPROJ_ARRIVALS)
+    ]
 
 
 def schedule_lmhead_gemv(sm_count: int) -> list[Instruction]:
@@ -266,17 +241,9 @@ def schedule_lmhead_gemv(sm_count: int) -> list[Instruction]:
     return instructions
 
 
-def build_instruction_list(
-    globs: Globals, num_layers: int | None = None
+def _build_instruction_list(
+    sm_count: int, layers: int, num_partials: int
 ) -> list[Instruction]:
-    """Build a flat list of instructions in dependency order (no round-robin)."""
-    device = _get_device(globs)
-    sm_count = _get_sm_count(device)
-    layers = num_layers if num_layers is not None else Qwen2Config.num_hidden_layers
-    num_partials = min(
-        MAX_REDUCTION_LIST,
-        max(1, _ceil_div(sm_count, Qwen2Config.num_attention_heads)),
-    )
     instructions: list[Instruction] = []
     for layer_idx in range(layers):
         instructions.extend(schedule_qkvproj_gemv(layer_idx, sm_count))
@@ -284,33 +251,51 @@ def build_instruction_list(
         instructions.extend(schedule_attention_reduction(layer_idx, num_partials))
         instructions.extend(schedule_oproj_gemv(layer_idx, sm_count))
         instructions.extend(schedule_upgate(layer_idx, sm_count))
-        instructions.extend(schedule_downproj(layer_idx, sm_count))
+        instructions.extend(schedule_downproj(layer_idx))
     if layers == Qwen2Config.num_hidden_layers:
         instructions.extend(schedule_lmhead_gemv(sm_count))
     return instructions
 
 
-def build_instruction_queues(globs: Globals, num_layers: int | None = None):
+def build_instruction_list(
+    globs: Globals, num_layers: int | None = None
+) -> list[Instruction]:
+    """Build a flat instruction stream in dependency order for PyVM execution."""
+    sm_count = _get_sm_count(_get_device(globs))
+    layers = num_layers if num_layers is not None else Qwen2Config.num_hidden_layers
+    return _build_instruction_list(sm_count, layers, pick_num_partials(sm_count))
+
+
+def build_instruction_queues(
+    globs: Globals, num_layers: int | None = None
+) -> list[list[Instruction]]:
+    """Construct editable per-SM instruction queues."""
     device = _get_device(globs)
     sm_count = _get_sm_count(device)
-    layers = num_layers if num_layers is not None else Qwen2Config.num_hidden_layers
-    num_partials = min(
-        MAX_REDUCTION_LIST,
-        max(1, _ceil_div(sm_count, Qwen2Config.num_attention_heads)),
-    )
-    instructions: list[Instruction] = []
-    for layer_idx in range(layers):
-        instructions.extend(schedule_qkvproj_gemv(layer_idx, sm_count))
-        instructions.extend(schedule_attention_split_kv(layer_idx, num_partials))
-        instructions.extend(schedule_attention_reduction(layer_idx, num_partials))
-        instructions.extend(schedule_oproj_gemv(layer_idx, sm_count))
-        instructions.extend(schedule_upgate(layer_idx, sm_count))
-        instructions.extend(schedule_downproj(layer_idx, sm_count))
-    if layers == Qwen2Config.num_hidden_layers:
-        instructions.extend(schedule_lmhead_gemv(sm_count))
+    layers = Qwen2Config.num_hidden_layers if num_layers is None else num_layers
+    instructions = _build_instruction_list(sm_count, layers, pick_num_partials(sm_count))
     return _round_robin_assign_to_sms(instructions, sm_count)
 
 
+@lru_cache(maxsize=None)
+def _static_instructions(device: torch.device, sm_count: int) -> torch.Tensor:
+    instructions = _build_instruction_list(
+        sm_count, Qwen2Config.num_hidden_layers, pick_num_partials(sm_count)
+    )
+    queues = _round_robin_assign_to_sms(instructions, sm_count)
+    return _tensorize_queues(queues, device)
+
+
+def static_instructions(device: torch.device) -> torch.Tensor:
+    """Return the shared static program for a device, ready on every stream."""
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _static_instructions(device, _get_sm_count(device))
+
+
 def build(globs: Globals, num_layers: int | None = None) -> torch.Tensor:
-    queues = build_instruction_queues(globs, num_layers=num_layers)
-    return tensorize_instructions(globs, queues)
+    """Bind the read-only process-wide table. Explicit slices own their tensors."""
+    if num_layers is not None and num_layers != Qwen2Config.num_hidden_layers:
+        return tensorize_instructions(globs, build_instruction_queues(globs, num_layers))
+    globs.instructions = static_instructions(_get_device(globs))
+    return globs.instructions

@@ -1,5 +1,5 @@
-# H100 decode preprocess — Qwen3-0.6B. Mirrors A100 decode globals, with an
-# optional ThunderKittens-specific KV reshape when for_mk=True.
+# H100 decode preprocess — Qwen3-0.6B, with an
+# optional native Hopper KV reshape when for_mk=True.
 from __future__ import annotations
 
 from typing import Any

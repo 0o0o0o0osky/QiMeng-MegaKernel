@@ -1,161 +1,47 @@
-#include "instruction_list.cuh"
-#include "utils.cuh"
+#include "include/gemv/bulk_gemv.cuh"
 
-using namespace kittens;
-using namespace megakernel;
-
-using globals = qwen3_0_6b_globals;
-
-// Same as LLaMA 1B / Qwen2.5: rms_matvec_pipeline with 3 output stages.
-// Qwen3 0.6B: oproj adds one per 16-element block (64 total); upgate waits for that.
-template <typename Config, typename Globals>
-struct rms_upgate_silu {
-    static constexpr int opcode = OPCODE_RMS_UPGATE_SILU;
-    static constexpr int prev_opcode = OPCODE_O_PROJ_RESIDUAL;
-    static constexpr int EXPECTED_ARRIVAL_COUNT = QWEN3_0_6B_OPROJ_BARRIER_COUNT;
-
-    struct parsed_instruction {
-        int layer_idx, num_blocks, iters;
-        int *block_idxs;
-        __device__ inline parsed_instruction(
-            typename Config::instruction_t &instruction) {
-            layer_idx = instruction[1];
-            num_blocks = instruction[3];
-            iters = 2 * num_blocks;
-            block_idxs = instruction + 4;
+namespace qwen {
+__device__ __forceinline__ void rms_upgate_gemv_silu(const DecodeStep &g, const int *ins) {
+    int layer = ins[1], count = ins[3];
+    if (unsigned(layer) >= kLayers || ins[2] != 0 || count < 0 || count > kInstructionWidth - 4)
+        asm volatile("trap;");
+    const NormWeights<kHidden> norm(g.mlp_norm_weights.raw_ptr + size_t(layer) * kHidden);
+    __shared__ BulkTiles buf;
+    buf.init();
+    auto load_pair = [&](int i) {
+        if (unsigned(ins[4 + i]) >= kIntermediate / kTile)
+            asm volatile("trap;");
+        const size_t offset =
+            (size_t(layer) * kIntermediate + size_t(ins[4 + i]) * kTile) * kHidden;
+        if (threadIdx.x == 0) {
+            buf.copy(i % 2, 0, g.up_weights.raw_ptr + offset, kTile * kHidden);
+            buf.copy(i % 2, kTile * kHidden, g.gate_weights.raw_ptr + offset, kTile * kHidden);
+            buf.expect(i % 2, 2 * kTile * kHidden);
         }
-        __device__ inline parsed_instruction(megakernel::state<Config> &s)
-            : parsed_instruction(s.instruction()) {}
     };
-
-    struct pipeline_specifics {
-        static __device__ inline void gmem_wait(const Globals &g,
-                                                megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            megakernel::mk_barrier_wait(
-                (volatile int32_t *)&g.Bar[{inst.layer_idx,
-                                            BARRIER_ROW(prev_opcode), 0}],
-                EXPECTED_ARRIVAL_COUNT);
-        }
-
-        static __device__ inline void
-        load_iter(megakernel::state<Config> &s, const globals &g, parsed_instruction &inst,
-                  int iter, int col_idx, kittens::st_bf<16, 512> &weight_chunk,
-                  kittens::semaphore &sem) {
-            auto block_idx = inst.block_idxs[iter / 2];
-            if (iter % 2 == 0) {
-                kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                    weight_chunk, g.up_weights,
-                    {inst.layer_idx, block_idx, col_idx}, sem);
-            } else {
-                kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                    weight_chunk, g.gate_weights,
-                    {inst.layer_idx, block_idx, col_idx}, sem);
+    if (count > 0)
+        load_pair(0);
+    await_count(counter(g, layer, OProj, 0), kHidden / kOTile);
+    GemvInput<kHidden> x;
+    x.normalize(g.hidden_states.raw_ptr, norm, g.rms_norm_eps);
+    for (int i = 0; i < count; ++i) {
+        if (i + 1 < count)
+            load_pair(i + 1);
+        buf.wait(i % 2, i / 2 % 2);
+        int block = ins[4 + i];
+        for (int j = threadIdx.x / 32; j < kTile; j += kWarps) {
+            int row = block * kTile + j;
+            bf16 up(x.dot(buf.tile(i % 2) + j * kHidden));
+            bf16 gate(x.dot(buf.tile(i % 2) + (kTile + j) * kHidden));
+            if (threadIdx.x % 32 == 0) {
+                bf16 silu(float(gate) / (1.0f + expf(-float(gate))));
+                g.silu_out.raw_ptr[row] = silu * up;
             }
         }
-
-        static __device__ inline void store(megakernel::state<Config> &s, const Globals &g,
-                                            parsed_instruction &inst,
-                                            int output_idx, int output_stage) {
-            if (output_idx % 2 == 0) {
-                return;
-            }
-
-            auto true_output_idx = output_idx / 2;
-            auto prev_output_idx = (output_idx - 1);
-            auto prev_output_stage = prev_output_idx % pipeline::OUTPUT_PIPELINE_STAGES;
-
-            int block_idx = inst.block_idxs[true_output_idx];
-
-            uint8_t *output_scratch_start =
-                pipeline::get_output_start(s, output_stage);
-            uint8_t *prev_output_scratch_start =
-                pipeline::get_output_start(s, prev_output_stage);
-
-            kittens::sv_bf<16> &out_smem =
-                *reinterpret_cast<kittens::sv_bf<16> *>(output_scratch_start);
-
-            kittens::rv_fl<16> up_out, gate_out, gate_scratch;
-
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(
-                prev_output_scratch_start, up_out);
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(
-                output_scratch_start, gate_out);
-
-            kittens::warp::mul(gate_scratch, gate_out, -1.f);
-            kittens::warp::exp(gate_scratch, gate_scratch);
-            kittens::warp::add(gate_scratch, gate_scratch, 1.f);
-            kittens::warp::div(gate_out, gate_out, gate_scratch);
-
-            kittens::warp::mul(gate_out, up_out, gate_out);
-
-            kittens::warp::sync();
-
-            kittens::warp::store(out_smem, gate_out);
-
-            kittens::warp::sync();
-
-            if (kittens::laneid() == 0) {
-                kittens::tma::store_async<cache_policy::EVICT_LAST>(g.silu_out, out_smem,
-                                                           {block_idx});
-                kittens::tma::store_async_wait();
-                asm volatile("fence.proxy.async.global;" ::: "memory");
-
-                parsed_instruction inst{s};
-                atomicAdd(
-                    &g.Bar[{inst.layer_idx, BARRIER_ROW(opcode),
-                            block_idx /
-                                QWEN3_0_6B_UPGATE_BLOCKS_PER_SIGNAL_BUCKET}],
-                    1);
-            }
-
-            kittens::warp::sync();
-        }
-    };
-
-    using pipeline =
-        rms_matvec_pipeline<Config, Globals, parsed_instruction,
-                            pipeline_specifics, &Globals::hidden_states,
-                            &Globals::mlp_norm_weights>;
-    static_assert(pipeline::OUTPUT_PIPELINE_STAGES == 3,
-                  "Qwen uses 3-stage pipeline (same as LLaMA 1B)");
-
-    struct controller {
-        static __device__ int
-        release_lid(const Globals &g,
-                    typename Config::instruction_t &instruction, int &query) {
-            return pipeline::release_lid(g, instruction, query);
-        }
-        static __device__ int init_semaphores(const Globals &g,
-                                              megakernel::state<Config> &s) {
-            return pipeline::init_semaphores(s);
-        }
-    };
-
-    struct loader {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            pipeline::loader_loop(s, g, inst.layer_idx);
-        }
-    };
-
-    struct launcher {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::launcher_loop(s, g);
-        }
-    };
-
-    struct consumer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::consumer_loop(s, g);
-        }
-    };
-
-    struct storer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::storer_loop<2>(s, g);
-        }
-    };
-};
+        if (i + 2 < count)
+            __syncthreads();
+    }
+    publish_count(counter(g, layer, UpGate, 0), count);
+    buf.inval();
+}
+} // namespace qwen

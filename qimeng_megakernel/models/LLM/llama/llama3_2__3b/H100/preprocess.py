@@ -1,5 +1,5 @@
 # H100 (Hopper) decode preprocess — Llama 3.2 3B.
-# ThunderKittens kernel uses 4D KV cache (L, S, H, D); Python Globals use 5D (L, B, S, H, D).
+# Native Hopper kernel uses 4D KV cache (L, S, H, D); Python Globals use 5D (L, B, S, H, D).
 # When for_mk=True preprocess outputs 4D KV (L, S, H, D) so call_mk passes cache directly.
 # Attention intermediates in the kernel are 4D (e.g. attn_out_intermediates 1×n_heads×partitions×head_dim);
 # Python allocates [nheads, max_attn, head_dim] / [nheads, max_attn] for fused/pyvm compatibility.

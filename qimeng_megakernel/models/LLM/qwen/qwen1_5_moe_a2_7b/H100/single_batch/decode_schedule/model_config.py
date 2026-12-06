@@ -1,12 +1,28 @@
 """Qwen1.5-MoE-A2.7B H100 single-batch model and schedule constants.
 
-``get_num_partials_for_device`` is shared by preprocess and the scheduler so the
-attention instruction fan-out and intermediate-buffer shape stay identical.
+Preprocess allocates the maximum SplitKV workspace. The scheduler selects the
+active fan-out for each decode position.
 """
 
 from __future__ import annotations
 
 import torch
+
+
+# SplitKV dispatch policy shared by the H100 PyVM and native kernel build.
+SHORT_KV = 48
+MEDIUM_KV = 256
+MEDIUM_PARTIALS = 4
+MAX_PARTIALS = 8
+
+
+def select_num_partials(kv_len: int) -> int:
+    """Select the number of partials from the inclusive KV length."""
+    if kv_len <= SHORT_KV:
+        return 1
+    if kv_len <= MEDIUM_KV:
+        return MEDIUM_PARTIALS
+    return MAX_PARTIALS
 
 
 class QwenMoeConfig:
@@ -33,7 +49,7 @@ class QwenMoeConfig:
     #: Q_HEADS_PER_INSTRUCTION and its barrier signal count.
     attn_reduction_size = 1
 
-    # L3 tiling granularity. Instruction tile_N fields index output-row blocks.
+    # Tiling granularity. Instruction tile_N fields index output-row blocks.
     tile_m_granularity = 1
     tile_n_granularity = 16
 
@@ -64,8 +80,8 @@ class QwenMoeConfig:
     # H100 hardware profile used by attention fan-out sizing.
     h100_sm_count = 132
     # Upper bound on the split-KV reduction list length: it is serialized into the
-    # 32-int instruction word (INTS_PER_INSTRUCTION - 5 = 27 slots).
-    max_num_partials = 27
+    # 32-int instruction word (32 minus seven fixed words).
+    max_num_partials = 25
 
     @classmethod
     def update_from_hf(cls, config):
@@ -215,7 +231,7 @@ def barrier_row(opcode: int) -> int:
 
 
 def barrier_expected_table() -> dict[str, int]:
-    """`(consumer, barrier)` -> expected count.  Authoritative source for L4.
+    """`(consumer, barrier)` -> expected count, shared by scheduler, PyVM, and kernel.
 
     Keys are `"op<consumer>@row<row>.slot<slot-kind>"`.  Values are the number of
     *tile-block signals* the consumer must observe before it may proceed.
@@ -228,9 +244,8 @@ def barrier_expected_table() -> dict[str, int]:
         "op2@row0.q_head": c.num_qkv_blocks_per_head,  # 8
         "op2@row0.k_head": c.num_qkv_blocks_per_head,  # 8
         "op2@row0.v_head": c.num_qkv_blocks_per_head,  # 8
-        # opcode 3 waits on all split-KV partials of each of its 4 Q heads
-        "op3@row1.q_head": get_num_partials_for_device(None),  # 8
-        # opcode 4 waits on every attention-reduction head
+        # Opcode 3 reads the expected fan-out from its instruction.
+        # Opcode 4 waits on every final attention head, from opcode 2 or 3.
         "op4@row2.slot0": c.num_attention_heads,  # 16
         # opcode 8 waits on the full o_proj residual
         "op8@row3.slot0": c.num_hidden_blocks,  # 128
@@ -274,12 +289,19 @@ def get_sm_count_for_device(device: torch.device | None = None) -> int:
     return _get_sm_count(device)
 
 
-def get_num_partials_for_device(device: torch.device | None = None) -> int:
-    """Return the one-wave Split-KV fan-out used by preprocess and scheduler.
+def splitkv_wave_cap(sm_count: int) -> int:
+    """Maximum SplitKV partials per KV head in one SM wave."""
+    wave_cap = max(1, sm_count // QwenMoeConfig.num_key_value_heads)
+    return min(wave_cap, QwenMoeConfig.max_num_partials)
 
-    On a 132-SM H100 with 16 KV heads this selects eight partials, producing 128
-    attention CTAs. The same value sizes both attention intermediate buffers.
-    """
-    sm_count = _get_sm_count(device)
-    n_kv = QwenMoeConfig.num_key_value_heads
-    return max(1, min(QwenMoeConfig.max_num_partials, sm_count // n_kv))
+
+def get_num_partials_for_device(device: torch.device | None = None) -> int:
+    """Return SplitKV workspace capacity for preprocess (8 on a 132-SM H100)."""
+    return splitkv_wave_cap(get_sm_count_for_device(device))
+
+
+if __name__ == "__main__":
+    print(
+        f"-DQWEN_MOE_SHORT_KV={SHORT_KV} -DQWEN_MOE_MEDIUM_KV={MEDIUM_KV} "
+        f"-DQWEN_MOE_MEDIUM_PARTIALS={MEDIUM_PARTIALS} -DQWEN_MOE_MAX_PARTIALS={MAX_PARTIALS}"
+    )

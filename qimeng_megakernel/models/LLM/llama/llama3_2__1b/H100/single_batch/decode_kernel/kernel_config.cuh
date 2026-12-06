@@ -1,16 +1,56 @@
 #pragma once
 
-// ========== GPU / kernel config (H100 / B200) ==========
-// SM counts and selection. Arch and macros (KITTENS_HOPPER, KITTENS_BLACKWELL)
-// are set in Makefile; pipeline (NUM_PAGES, INSTRUCTION_WIDTH, etc.) is in
-// include/config.cuh (megakernel::default_config).
+// ============================================================================
+// kernel_config.cuh: Hardware and CTA launch configuration for Llama-3.2-1B
+// H100 single-batch persistent decode MegaKernel.
+// ============================================================================
 
-#define H100_SM_COUNT 132
-#define B200_SM_COUNT 148
+namespace llama1b {
 
-// Active SM count: H100 when KITTENS_BLACKWELL is not set, B200 otherwise.
-#ifdef KITTENS_BLACKWELL
-#define KERNEL_SM_COUNT B200_SM_COUNT
-#else
-#define KERNEL_SM_COUNT H100_SM_COUNT
+struct KernelConfig {
+    static constexpr int SM_COUNT = 132;
+    static constexpr int NUM_THREADS = 512;
+    static constexpr int NUM_WARPS = NUM_THREADS / 32;
+    // Dynamic SMEM budget for op scratchpad + cached instruction queue chunk.
+    static constexpr int DYNAMIC_SHARED_MEMORY = 224 * 1024;
+
+    // Static instruction record geometry (matches Python decode scheduler).
+    // Production Llama-3.2-1B queue has 81 slots per SM; 96 fits in 1 chunk.
+    static constexpr int INSTRUCTION_WIDTH = 32;
+    static constexpr int QUEUE_CHUNK = 96;
+    static constexpr int BATCH_CAPACITY = 1;
+};
+
+constexpr int kSMs = KernelConfig::SM_COUNT;
+constexpr int kThreads = KernelConfig::NUM_THREADS;
+constexpr int kWarps = KernelConfig::NUM_WARPS;
+constexpr int kDynamicSharedBytes = KernelConfig::DYNAMIC_SHARED_MEMORY;
+constexpr int kInstructionWidth = KernelConfig::INSTRUCTION_WIDTH;
+
+// SplitKV bucket thresholds injected from model_config.py.
+#ifndef LLAMA_SPLITKV_KV_0
+#define LLAMA_SPLITKV_KV_0 95
+#define LLAMA_SPLITKV_P_0 1
+#define LLAMA_SPLITKV_KV_1 192
+#define LLAMA_SPLITKV_P_1 4
+#define LLAMA_SPLITKV_KV_2 256
+#define LLAMA_SPLITKV_P_2 6
+#define LLAMA_SPLITKV_KV_3 480
+#define LLAMA_SPLITKV_P_3 8
+#define LLAMA_SPLITKV_KV_4 4096
+#define LLAMA_SPLITKV_P_4 12
+#define LLAMA_MAX_PARTIALS 16
 #endif
+
+constexpr int kMaxPartials = LLAMA_MAX_PARTIALS;
+
+__device__ __forceinline__ int select_num_partials(int kv_len) {
+    if (kv_len <= LLAMA_SPLITKV_KV_0) return LLAMA_SPLITKV_P_0;
+    if (kv_len <= LLAMA_SPLITKV_KV_1) return LLAMA_SPLITKV_P_1;
+    if (kv_len <= LLAMA_SPLITKV_KV_2) return LLAMA_SPLITKV_P_2;
+    if (kv_len <= LLAMA_SPLITKV_KV_3) return LLAMA_SPLITKV_P_3;
+    if (kv_len <= LLAMA_SPLITKV_KV_4) return LLAMA_SPLITKV_P_4;
+    return LLAMA_MAX_PARTIALS;
+}
+
+}  // namespace llama1b

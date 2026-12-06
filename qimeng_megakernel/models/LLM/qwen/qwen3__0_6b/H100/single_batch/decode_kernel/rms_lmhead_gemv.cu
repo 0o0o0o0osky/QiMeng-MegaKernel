@@ -1,112 +1,65 @@
-#include "instruction_list.cuh"
-#include "utils.cuh"
+#include <megakernel/common/embed_argmax.cuh>
 
-using namespace kittens;
-using namespace megakernel;
+#include "include/gemv/bulk_gemv.cuh"
 
-using globals = qwen3_0_6b_globals;
-
-template <typename Config, typename Globals> struct rms_lm_head {
-    static constexpr int opcode = OPCODE_RMS_LM_HEAD;
-    static constexpr int EXPECTED_ARRIVAL_COUNT = QWEN3_0_6B_DOWNPROJ_BARRIER_COUNT;
-
-    struct parsed_instruction {
-        int start_block_idx, end_block_idx, iters;
-        __device__ inline parsed_instruction(
-            typename Config::instruction_t &instruction) {
-            start_block_idx = instruction[1];
-            end_block_idx = instruction[2];
-            iters = end_block_idx - start_block_idx;
-        }
-        __device__ inline parsed_instruction(megakernel::state<Config> &s)
-            : parsed_instruction(s.instruction()) {}
+namespace qwen {
+template <bool FusedGreedy>
+__device__ __forceinline__ void rms_lmhead_gemv(const DecodeStep &g, const int *ins) {
+    if (ins[1] < 0 || ins[2] < ins[1] || ins[2] > kVocab / kTile)
+        asm volatile("trap;");
+    if (g.Bar.batch() == 2) {
+        // Contiguous, disjoint slices. The next grid observes all stores by
+        // stream order, including CTAs that finish after CTA 0 advances state.
+        megakernel::clear_next_barrier_bank(g.Bar.raw_ptr, g.Bar.stride<0>(), g.parity, kSMs);
+    }
+    const NormWeights<kHidden> norm(g.lm_head_norm_weights.raw_ptr);
+    __shared__ BulkTiles buf;
+    constexpr int rows = 32;
+    int start = ins[1] * kTile, stop = ins[2] * kTile;
+    buf.init();
+    auto load_tile = [&](int tile) {
+        int base = start + tile * rows;
+        buf.load(tile % 2, g.lm_head_weights.raw_ptr + size_t(base) * kHidden,
+                 min(rows, stop - base) * kHidden);
     };
-
-    struct pipeline_specifics {
-        static __device__ inline void gmem_wait(const Globals &g,
-                                                megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            megakernel::mk_barrier_wait(
-                (volatile int32_t *)&g.Bar[{
-                    globals::num_layers - 1,
-                    BARRIER_ROW(OPCODE_DOWN_PROJ_RESIDUAL), 0}],
-                EXPECTED_ARRIVAL_COUNT);
-        }
-
-        static __device__ inline void
-        load_iter(megakernel::state<Config> &s, const globals &g, parsed_instruction &inst,
-                  int iter, int col_idx, kittens::st_bf<16, 512> &weight_chunk,
-                  kittens::semaphore &sem) {
-            auto block_idx = inst.start_block_idx + iter;
-            kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                weight_chunk, g.lm_head_weights, {block_idx, col_idx}, sem);
-        }
-
-        static __device__ inline void store(megakernel::state<Config> &s, const Globals &g,
-                                            parsed_instruction &inst,
-                                            int output_idx, int output_stage) {
-
-            int block_idx = inst.start_block_idx + output_idx;
-
-            uint8_t *output_scratch_start =
-                pipeline::get_output_start(s, output_stage);
-            kittens::sv_bf<16> &logits_smem_bf =
-                *reinterpret_cast<kittens::sv_bf<16> *>(output_scratch_start);
-
-            kittens::rv_fl<16> logits_rv;
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(
-                output_scratch_start, logits_rv);
-
-            kittens::warp::sync();
-            kittens::warp::store(logits_smem_bf, logits_rv);
-            kittens::warp::sync();
-
-            if (kittens::warp::laneid() == 0) {
-                kittens::tma::store_async<cache_policy::EVICT_LAST>(
-                    g.logits, logits_smem_bf, {0, 0, 0, block_idx});
-                kittens::tma::store_async_read_wait();
+    if (start < stop)
+        load_tile(0);
+    await_count(counter(g, kLayers - 1, DownProj, 0), kDownTotal);
+    GemvInput<kHidden> x;
+    x.normalize(g.hidden_states.raw_ptr, norm, g.rms_norm_eps);
+    float best_val = -INFINITY;
+    int best_idx = INT_MAX;
+    for (int tile = 0, base = start; base < stop; ++tile, base += rows) {
+        if (base + rows < stop)
+            load_tile(tile + 1);
+        buf.wait(tile % 2, tile / 2 % 2);
+        for (int j = threadIdx.x / 32; j < min(rows, stop - base); j += kWarps) {
+            float value = x.dot(buf.tile(tile % 2) + j * kHidden);
+            if (threadIdx.x % 32 == 0) {
+                const int vocab_idx = base + j;
+                const bf16 rounded = __float2bfloat16_rn(value);
+                if constexpr (FusedGreedy) {
+                    const float bf_val = __bfloat162float(rounded);
+                    if (megakernel::argmax_better(bf_val, vocab_idx, best_val, best_idx)) {
+                        best_val = bf_val;
+                        best_idx = vocab_idx;
+                    }
+                } else {
+                    g.logits.raw_ptr[vocab_idx] = rounded;
+                }
             }
-
-            kittens::warp::sync();
         }
-    };
-
-    using pipeline =
-        rms_matvec_pipeline<Config, Globals, parsed_instruction,
-                            pipeline_specifics, &Globals::hidden_states,
-                            &Globals::lm_head_norm_weights>;
-
-    struct controller {
-        static __device__ int
-        release_lid(const Globals &g,
-                    typename Config::instruction_t &instruction, int &query) {
-            return pipeline::release_lid(g, instruction, query);
-        }
-
-        static __device__ int init_semaphores(const Globals &g,
-                                              megakernel::state<Config> &s) {
-            return pipeline::init_semaphores(s);
-        }
-    };
-    struct loader {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::loader_loop(s, g, 0);
-        }
-    };
-    struct launcher {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::launcher_loop(s, g);
-        }
-    };
-    struct consumer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::consumer_loop(s, g);
-        }
-    };
-    struct storer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::storer_loop(s, g);
-        }
-    };
-};
+        __syncthreads();
+    }
+    // Empty ranges also reached the CTA barrier before the compute loop.
+    buf.inval();
+    if constexpr (FusedGreedy) {
+        float *warp_vals = reinterpret_cast<float *>(BulkTiles::tile(0));
+        int *warp_idxs = reinterpret_cast<int *>(warp_vals + KernelConfig::NUM_WARPS);
+        megakernel::block_argmax_reduce<KernelConfig::NUM_THREADS>(
+            best_val, best_idx, warp_vals, warp_idxs,
+            g.argmax_vals + blockIdx.x, g.argmax_idxs + blockIdx.x);
+        megakernel::publish_count(counter(g, 0, LmHead, BAR_LMHEAD_DONE), 1);
+    }
+}
+} // namespace qwen

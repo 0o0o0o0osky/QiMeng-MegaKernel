@@ -1,11 +1,12 @@
-import math
+"""Scheduler for Llama 3.2 1B H100 single-batch decode."""
 from dataclasses import dataclass, fields
+from functools import lru_cache
 
 import torch
 
 from qimeng_megakernel.models.instruction import Instruction
 from ..globs import Globals
-from ..model_config import LlamaConfig
+from ..model_config import LlamaConfig, MAX_PARTIALS, select_num_partials
 from .instruction_defs import (
     RMS_QKVProj_GEMV_RoPE,
     DecodeAttentionSplitKV,
@@ -15,13 +16,13 @@ from .instruction_defs import (
     DownProj_GEMV_Residual,
     RMS_LMHead_GEMV,
     TILE_N_GRANULARITY,
-    SPLIT_K_GRANULARITY,
+    UPGATE_BLOCKS_PER_SIGNAL_BUCKET,
 )
 
 INTS_PER_INSTRUCTION = 32
 ATTN_REDUCTION_SIZE = 4
 MAX_TILE_BLOCKS_PER_INSTRUCTION = INTS_PER_INSTRUCTION - 6
-MAX_REDUCTION_LIST = INTS_PER_INSTRUCTION - 5
+MAX_REDUCTION_LIST = INTS_PER_INSTRUCTION - 7
 
 
 @dataclass
@@ -45,6 +46,8 @@ def _assert_div(a: int, b: int) -> int:
 
 
 def _get_device(globs: Globals) -> torch.device:
+    if isinstance(globs.hidden_states, torch.Tensor):
+        return globs.hidden_states.device
     for field in fields(globs):
         value = getattr(globs, field.name)
         if isinstance(value, torch.Tensor):
@@ -59,10 +62,7 @@ def _get_sm_count(device: torch.device) -> int:
     """H100-specific: returns SM count, capped at 132; errors if < 132."""
     if device.type != "cuda":
         return 1
-    try:
-        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    except Exception:
-        return 1
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     if sm_count < H100_SM_COUNT:
         raise ValueError(
             f"This schedule targets H100 ({H100_SM_COUNT} SMs). "
@@ -71,55 +71,13 @@ def _get_sm_count(device: torch.device) -> int:
     return min(sm_count, H100_SM_COUNT)
 
 
-# Split-KV fan-out is bounded by one CTA wave and the serialized reduction list.
-# The KV buckets select more parallelism as the reduction length grows. P=1 writes
-# the final attention output directly and omits the identity reduction instruction.
-_PARTIALS_BY_KV: tuple[tuple[int, int], ...] = (
-    (224, 1),
-    (768, 4),
-    (2048, 8),
-    (4096, 12),
-)
-_PARTIALS_LONG_KV = 16
-
-
 def pick_num_partials(sm_count: int, kv_len: int | None = None) -> int:
-    """Select KV-adaptive Split-K fan-out within wave and instruction-capacity limits.
-
-    ``kv_len`` is the maximum KV length covered by the prebuilt instruction stream.
-    """
-    wave_cap = max(1, sm_count // LlamaConfig.num_key_value_heads)
-    cap = min(MAX_REDUCTION_LIST, wave_cap)
-    if kv_len is None or kv_len <= 0:
-        return cap
-    num_partials = _PARTIALS_LONG_KV
-    for kv_hi, candidate in _PARTIALS_BY_KV:
-        if kv_len <= kv_hi:
-            num_partials = candidate
-            break
-    # Each partial owns at least one 16-token KV block.
-    total_kv_blocks = _ceil_div(kv_len, LlamaConfig.attn_kv_block_size)
-    return max(1, min(cap, num_partials, total_kv_blocks))
-
-
-def _max_kv_len(globs: Globals) -> int | None:
-    """Return the maximum KV length used by this decode request.
-
-    The decode entry point pads the sequence dimension of ``k_cache`` to
-    ``prompt_len + max_new_tokens``. Its length is therefore the final KV
-    length for the request. ``position_id + 1`` provides a lower bound.
-    """
-    kv_len = 0
-    pos = getattr(globs, "position_id", None)
-    if pos is not None:
-        kv_len = int(pos) + 1
-    k_cache = getattr(globs, "k_cache", None)
-    if isinstance(k_cache, torch.Tensor):
-        if k_cache.dim() == 5:      # [layers, batch, seq, kv_heads, head_dim]
-            kv_len = max(kv_len, int(k_cache.shape[2]))
-        elif k_cache.dim() == 4:    # [layers, seq, kv_heads, head_dim] for MegaKernel
-            kv_len = max(kv_len, int(k_cache.shape[1]))
-    return kv_len if kv_len > 0 else None
+    cap = min(
+        MAX_PARTIALS,
+        MAX_REDUCTION_LIST,
+        max(1, sm_count // LlamaConfig.num_key_value_heads),
+    )
+    return cap if kv_len is None or kv_len <= 0 else min(cap, select_num_partials(kv_len))
 
 
 def _serialize_and_pad(instruction: Instruction) -> list[int]:
@@ -132,21 +90,24 @@ def _serialize_and_pad(instruction: Instruction) -> list[int]:
 def tensorize_instructions(
     globs: Globals, instruction_queues: list[list[Instruction]]
 ) -> torch.Tensor:
+    globs.instructions = _tensorize_queues(instruction_queues, _get_device(globs))
+    return globs.instructions
+
+
+def _tensorize_queues(
+    instruction_queues: list[list[Instruction]], device: torch.device
+) -> torch.Tensor:
     num_sms = len(instruction_queues)
     max_queue_len = max((len(queue) for queue in instruction_queues), default=0)
-    for queue in instruction_queues:
-        queue.extend([NoOp()] * (max_queue_len - len(queue)))
-
-    flattened = []
+    noop = _serialize_and_pad(NoOp())
+    flattened: list[list[int]] = []
     for queue in instruction_queues:
         flattened.extend(_serialize_and_pad(instruction) for instruction in queue)
+        flattened.extend(noop for _ in range(max_queue_len - len(queue)))
 
-    device = _get_device(globs)
-    serialized = torch.tensor(flattened, dtype=torch.int32, device=device).view(
+    return torch.tensor(flattened, dtype=torch.int32, device=device).view(
         num_sms, -1, INTS_PER_INSTRUCTION
     )
-    globs.instructions = serialized
-    return serialized
 
 
 def _chunk_list(items: list[int], chunk_size: int) -> list[list[int]]:
@@ -182,11 +143,19 @@ def _round_robin_assign_to_sms(
 
 
 def schedule_qkvproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
-    # GEMV: one instruction per SM, each covers a range of tile_N (output blocks); persistent
-    # kernel style (load activation once per SM). M_idx=0, tile_M_granularity=1; granularity fixed.
+    # Cache producers share a CTA per pair of tiles so they can publish both
+    # tiles of the same head together. Distribute the query tiles over the rest.
     instructions: list[Instruction] = []
-    num_output_blocks = _ceil_div(LlamaConfig.qkv_out_dim, TILE_N_GRANULARITY)  # 192 for 3072/16
-    for n_start, n_end in _split_n_tiles(num_output_blocks, sm_count):
+    q_tiles = _assert_div(LlamaConfig.num_attention_heads * LlamaConfig.head_dim,
+                          TILE_N_GRANULARITY)
+    total_tiles = _assert_div(LlamaConfig.qkv_out_dim, TILE_N_GRANULARITY)
+    kv_pairs = _assert_div(total_tiles - q_tiles, 2)
+    if sm_count > kv_pairs:
+        ranges = _split_n_tiles(q_tiles, sm_count - kv_pairs)
+        ranges.extend((tile, tile + 2) for tile in range(q_tiles, total_tiles, 2))
+    else:
+        ranges = _split_n_tiles(total_tiles, sm_count)
+    for n_start, n_end in ranges:
         instructions.append(
             RMS_QKVProj_GEMV_RoPE(
                 layer_idx=layer_idx,
@@ -201,11 +170,16 @@ def schedule_qkvproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
 def schedule_attention_split_kv(
     layer_idx: int, num_partials: int
 ) -> list[Instruction]:
-    """Emit SplitKV instructions: one per (kv_head, partial). Each handles gqa_ratio Q heads over
-    a slice of the KV sequence; num_partials is chosen so num_kv_heads * num_partials ~ sm_count."""
+    """Emit SplitKV instructions: one per (partial, kv_head).
+
+    Place tail partials (>11, inactive for KV <= 4096) first so slots 0..31
+    absorb inactive work on 2-tile QKV / Reduction SMs, while active partials
+    0..11 land on fast 1-tile QKV SMs 32..127.
+    """
     instructions: list[Instruction] = []
-    for kv_head_idx in range(LlamaConfig.num_key_value_heads):
-        for partial_idx in range(num_partials):
+    partial_order = (*range(num_partials - 1, 11, -1), *range(min(num_partials, 12)))
+    for partial_idx in partial_order:
+        for kv_head_idx in range(LlamaConfig.num_key_value_heads):
             instructions.append(
                 DecodeAttentionSplitKV(
                     layer_idx=layer_idx,
@@ -221,34 +195,16 @@ def schedule_attention_reduction(
     layer_idx: int,
     num_partials: int,
 ) -> list[Instruction]:
-    """Emit the AttentionReduction phase — **except when num_partials == 1**.
-
-    With P == 1 the single SplitKV partial per kv head already covers the whole
-    KV range, so the reduction is an identity merge: it would cost one extra
-    barrier phase per layer plus an O/LSE global round trip for nothing.
-
-    Barrier conservation when this returns []:
-      * row 1 (SplitKV -> Reduction) gets no producer and no consumer;
-      * SplitKV instead signals row 2 slot 0 with +GQA_RATIO each
-        (decode_attention_splitkv.cu / python_vm.decode_attention_split_kv),
-        so o_proj still sees exactly num_attention_heads (= 8 x 4) arrivals on
-        the same row/slot it always waited on. o_proj is unchanged.
-    The kernel takes its skip branch off the same `num_partials` instruction
-    field, so scheduler and kernel cannot disagree.
-    """
-    if num_partials == 1:
-        return []
-    instructions: list[Instruction] = []
-    for head_start_idx in range(0, LlamaConfig.num_attention_heads, ATTN_REDUCTION_SIZE):
-        instructions.append(
-            DecodeAttentionReduction(
-                layer_idx=layer_idx,
-                head_start_idx=head_start_idx,
-                num_partials=num_partials,
-                reduction_list=list(range(num_partials)),
-            )
+    """One reduction consumes the active partials of four Q heads (one KV group)."""
+    return [
+        DecodeAttentionReduction(
+            layer_idx=layer_idx,
+            head_start_idx=head_start_idx,
+            num_partials=num_partials,
+            reduction_list=list(range(num_partials)),
         )
-    return instructions
+        for head_start_idx in range(0, LlamaConfig.num_attention_heads, ATTN_REDUCTION_SIZE)
+    ]
 
 
 def schedule_oproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
@@ -268,31 +224,15 @@ def schedule_oproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
 
 
 def schedule_upgate(layer_idx: int, sm_count: int) -> list[Instruction]:
-    """Up/Gate GEMV + SiLU, one instruction per SM, **strided** block assignment.
+    """Stripe UpGate output tiles across CTAs in bucket order.
 
-    SM i owns blocks {i, i+sm_count, i+2*sm_count, ...} rather than a contiguous
-    run.  Two reasons, both about the UPGATE -> DOWNPROJ edge:
-
-    1. **Bucket fill order.**  The kernel signals bucket
-       ``block_idx // UPGATE_BLOCKS_PER_SIGNAL_BUCKET``, and downproj split-K
-       instruction ``b`` waits on bucket ``b`` alone.  With contiguous
-       assignment every one of an SM's blocks lands in the same bucket, so a
-       bucket only fills once a whole contiguous quarter of the SMs has
-       finished, providing little improvement over a device-wide barrier.
-       Strided, each SM's *first* block lands in bucket 0, its next in bucket 1,
-       and so on, so bucket b fills at roughly (b+1)/num_buckets of the phase
-       and downproj can start on bucket 0 while upgate is still working.
-    2. **DRAM locality.**  At any instant the 132 SMs are then reading
-       up/gate weight rows {t*sm_count .. t*sm_count + 131} -- a contiguous
-       run -- instead of a stride-4 comb with holes.
-
-    Ascending order within the list matters: the storer signals in list order,
-    so ascending keeps buckets filling low-to-high, which is the order the
-    downproj queue consumes them in.
+    On H100 each of 128 CTAs produces one tile per bucket. The first tiles
+    complete bucket 0 while later buckets are still in flight. CTAs read
+    neighboring weight rows and publish their tiles in increasing bucket order.
     """
     instructions: list[Instruction] = []
     num_n_tiles = _ceil_div(LlamaConfig.intermediate_size, TILE_N_GRANULARITY)
-    groups = min(num_n_tiles, sm_count)
+    groups = min(num_n_tiles, sm_count, UPGATE_BLOCKS_PER_SIGNAL_BUCKET)
     for sm in range(groups):
         tile_block_idxs = list(range(sm, num_n_tiles, groups))  # ascending
         for chunk in _chunk_list(tile_block_idxs, MAX_TILE_BLOCKS_PER_INSTRUCTION):
@@ -306,49 +246,18 @@ def schedule_upgate(layer_idx: int, sm_count: int) -> list[Instruction]:
     return instructions
 
 
-def schedule_downproj(layer_idx: int, sm_count: int) -> list[Instruction]:
-    """
-    Split-K GEMV contributions update the BF16 residual
-    in place and publish completion through opcode 6.
-    
-    tile_N indexes OUTPUT row blocks (HiddenDim / TILE_N_GRANULARITY = 128).
-    split_K partitions the INPUT (IntermDim) into SPLIT_K_GRANULARITY chunks (4).
-    
-    SM mapping keeps activations resident:
-    - Partition ``sm_count`` SMs into ``num_split_k`` groups.
-    - Assign one split-K partition to each group.
-    - Distribute the 128 output tiles evenly within each group.
-    - Emit approximately ``sm_count`` fusion instructions in total.
-    
-    For 108 SMs and four split-K partitions, groups 0 through 3 use SM ranges
-    0--26, 27--53, 54--80, and 81--107, respectively. Each group processes
-    output tiles 0--31 for its split-K partition.
-    """
-    instructions: list[Instruction] = []
-    num_split_k = _ceil_div(LlamaConfig.intermediate_size, SPLIT_K_GRANULARITY)
-    num_n_tiles = _ceil_div(LlamaConfig.hidden_size, TILE_N_GRANULARITY)  # 128 output tiles
-    
-    # Assign one split-K partition to each SM group.
-    sms_per_group = max(1, sm_count // num_split_k)  # Avoid division by zero.
-    
-    for split_k_idx in range(num_split_k):
-        # SM range assigned to the current split-K partition.
-        group_start_sm = split_k_idx * sms_per_group
-        group_end_sm = min((split_k_idx + 1) * sms_per_group, sm_count) if split_k_idx < num_split_k - 1 else sm_count
-        group_sm_count = max(1, group_end_sm - group_start_sm)
-        
-        # Distribute the output tiles across the current SM group.
-        for seg_start, seg_end in _split_n_tiles(num_n_tiles, group_sm_count):
-            instructions.append(
-                DownProj_GEMV_Residual(
-                    layer_idx=layer_idx,
-                    tile_M_idx=0,
-                    tile_N_start_idx=seg_start,
-                    tile_N_end_idx=seg_end,
-                    split_K_idx=split_k_idx,
-                )
-            )
-    return instructions
+def schedule_downproj(layer_idx: int) -> list[Instruction]:
+    # One Full-K instruction per output tile fits in a single H100 CTA wave.
+    num_n_tiles = _assert_div(LlamaConfig.hidden_size, TILE_N_GRANULARITY)
+    return [
+        DownProj_GEMV_Residual(
+            layer_idx=layer_idx,
+            tile_M_idx=0,
+            tile_N_start_idx=tile_idx,
+            tile_N_end_idx=tile_idx + 1,
+        )
+        for tile_idx in range(num_n_tiles)
+    ]
 
 
 def schedule_lmhead_gemv(sm_count: int) -> list[Instruction]:
@@ -364,17 +273,9 @@ def schedule_lmhead_gemv(sm_count: int) -> list[Instruction]:
     return instructions
 
 
-def build_instruction_list(
-    globs: Globals, num_layers: int | None = None
+def _build_instruction_list(
+    sm_count: int, layers: int, num_partials: int
 ) -> list[Instruction]:
-    """
-    Build a flat list of instructions in dependency order (no round-robin).
-    Used by tests to run_pyvm_sequence(globs, instructions, handler_map).
-    """
-    device = _get_device(globs)
-    sm_count = _get_sm_count(device)
-    layers = num_layers if num_layers is not None else LlamaConfig.num_hidden_layers
-    num_partials = pick_num_partials(sm_count, _max_kv_len(globs))
     instructions: list[Instruction] = []
     for layer_idx in range(layers):
         instructions.extend(schedule_qkvproj_gemv(layer_idx, sm_count))
@@ -382,30 +283,63 @@ def build_instruction_list(
         instructions.extend(schedule_attention_reduction(layer_idx, num_partials))
         instructions.extend(schedule_oproj_gemv(layer_idx, sm_count))
         instructions.extend(schedule_upgate(layer_idx, sm_count))
-        instructions.extend(schedule_downproj(layer_idx, sm_count))
+        instructions.extend(schedule_downproj(layer_idx))
     if layers == LlamaConfig.num_hidden_layers:
         instructions.extend(schedule_lmhead_gemv(sm_count))
     return instructions
 
 
-def build_instruction_queues(globs: Globals, num_layers: int | None = None):
-    device = _get_device(globs)
-    sm_count = _get_sm_count(device)
+def build_instruction_list(
+    globs: Globals, num_layers: int | None = None
+) -> list[Instruction]:
+    """Build a flat instruction stream in dependency order for PyVM execution."""
+    sm_count = _get_sm_count(_get_device(globs))
     layers = num_layers if num_layers is not None else LlamaConfig.num_hidden_layers
-    num_partials = pick_num_partials(sm_count, _max_kv_len(globs))
-    instructions: list[Instruction] = []
-    for layer_idx in range(layers):
-        instructions.extend(schedule_qkvproj_gemv(layer_idx, sm_count))
-        instructions.extend(schedule_attention_split_kv(layer_idx, num_partials))
-        instructions.extend(schedule_attention_reduction(layer_idx, num_partials))
-        instructions.extend(schedule_oproj_gemv(layer_idx, sm_count))
-        instructions.extend(schedule_upgate(layer_idx, sm_count))
-        instructions.extend(schedule_downproj(layer_idx, sm_count))
-    if layers == LlamaConfig.num_hidden_layers:
-        instructions.extend(schedule_lmhead_gemv(sm_count))
+    return _build_instruction_list(sm_count, layers, pick_num_partials(sm_count))
+
+
+def build_instruction_queues(
+    globs: Globals, num_layers: int | None = None
+) -> list[list[Instruction]]:
+    """Construct editable per-SM instruction queues."""
+    sm_count = _get_sm_count(_get_device(globs))
+    layers = LlamaConfig.num_hidden_layers if num_layers is None else num_layers
+    instructions = _build_instruction_list(sm_count, layers, pick_num_partials(sm_count))
     return _round_robin_assign_to_sms(instructions, sm_count)
 
 
+@lru_cache(maxsize=None)
+def _static_instructions(device: torch.device, sm_count: int) -> torch.Tensor:
+    instructions = _build_instruction_list(
+        sm_count, LlamaConfig.num_hidden_layers, pick_num_partials(sm_count)
+    )
+    queues: list[list[Instruction]] = [[] for _ in range(sm_count)]
+    previous_layer = None
+    slot = 0
+    for index, instruction in enumerate(instructions):
+        layer = getattr(instruction, "layer_idx", None)
+        # Keep the transformer work assigned to the same CTA in every layer.
+        # LMHead uses the original round-robin offset after the last layer.
+        if layer is None:
+            slot = index
+        elif layer != previous_layer:
+            slot = 0
+        queues[slot % sm_count].append(instruction)
+        slot += 1
+        previous_layer = layer
+    return _tensorize_queues(queues, device)
+
+
+def static_instructions(device: torch.device) -> torch.Tensor:
+    """Return the shared static program for a device, ready on every stream."""
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _static_instructions(device, _get_sm_count(device))
+
+
 def build(globs: Globals, num_layers: int | None = None) -> torch.Tensor:
-    queues = build_instruction_queues(globs, num_layers=num_layers)
-    return tensorize_instructions(globs, queues)
+    """Bind the read-only process-wide table. Explicit slices own their tensors."""
+    if num_layers is not None and num_layers != LlamaConfig.num_hidden_layers:
+        return tensorize_instructions(globs, build_instruction_queues(globs, num_layers))
+    globs.instructions = static_instructions(_get_device(globs))
+    return globs.instructions

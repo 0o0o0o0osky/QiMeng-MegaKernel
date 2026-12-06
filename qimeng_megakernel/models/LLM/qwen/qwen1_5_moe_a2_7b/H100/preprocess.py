@@ -2,8 +2,8 @@
 
 The configured device determines ``num_partials``. Decode buffers are allocated once,
 barriers have shape ``[L, 15, 128]`` for opcodes 1 through 14 plus a spare row, and
-routed-expert weights expose zero-copy three-dimensional views compatible with
-ThunderKittens ``gl<>``. Every tensor is contiguous and resident on the target device.
+routed-expert weights expose zero-copy three-dimensional flattened views compatible
+with the kernel ``TensorView`` ABI. Every tensor is contiguous and resident on the target device.
 This module allocates tensors; it does not schedule or execute instructions.
 """
 
@@ -33,7 +33,7 @@ from qimeng_megakernel.models.LLM.qwen.qwen1_5_moe_a2_7b.H100.single_batch.decod
 
 
 def _on_device(t: torch.Tensor, device: torch.device) -> torch.Tensor:
-    """Contiguous + on `device`, without gratuitous copies."""
+    """Return a contiguous tensor on `device`, avoiding unnecessary copies."""
     if t.device != device:
         t = t.to(device)
     return t.contiguous()
@@ -42,8 +42,8 @@ def _on_device(t: torch.Tensor, device: torch.device) -> torch.Tensor:
 def _flat_expert_view(w: torch.Tensor, name: str) -> torch.Tensor:
     """Collapse (L, E, a, b) -> (L*E, a, b) with a guaranteed zero-copy `.view()`.
 
-    `.view()` (not `.reshape()`) so that a layout that would force a copy raises instead
-    of silently duplicating 15.5 GiB.  The data_ptr assert is the belt to that braces.
+    `.view()` (not `.reshape()`) so a non-contiguous layout raises instead of
+    silently duplicating 15.5 GiB. Assert `data_ptr` equality to confirm zero-copy.
     """
     if w.dim() != 4:
         raise ValueError(f"{name}: expected 4D (L, E, a, b), got {tuple(w.shape)}")
@@ -75,7 +75,7 @@ def preprocess_decode(
             model_name, device=prefill.logits.device, dtype=prefill.logits.dtype
         )
     if model is None:
-        # Degenerate path (KV-only probe); kept for parity with the A100 entry point.
+        # KV-only fallback when no model is provided.
         return Globals(
             k_cache=kv.k_cache.contiguous(), v_cache=kv.v_cache.contiguous()
         )
@@ -128,17 +128,17 @@ def preprocess_decode(
             model.model.embed_tokens(first_gen).squeeze(0).squeeze(0).to(dtype)
         )
 
-    # D1: single source of truth, shared with the L3 scheduler.
+    # Shared with the decode scheduler so attention buffers match the schedule.
     num_partials = get_num_partials_for_device(dev)
 
-    # D3: opcodes 1..14 -> rows 0..13, +1 spare row.
+    # Barrier rows cover opcodes 1..14 (rows 0..13) plus one spare row.
     barriers = torch.zeros(
         (n_layers, QwenMoeConfig.num_opcode_rows, QwenMoeConfig.barrier_slots),
         dtype=torch.int32,
         device=dev,
     )
 
-    # D4: 4D routed-expert stacks + their zero-copy 3D views.
+    # 4D routed-expert stacks + their zero-copy 3D flattened views.
     expert_gate_up = _on_device(weights["expert_gate_up_proj_weights"], dev)
     expert_down = _on_device(weights["expert_down_proj_weights"], dev)
     expert_gate_up_flat = _flat_expert_view(
@@ -155,7 +155,7 @@ def preprocess_decode(
         qkv_bias = _on_device(qkv_bias, dev)
 
     globs = Globals(
-        # instructions stays None: owned by the L3 scheduler.
+        # instructions stays None: owned by the decode scheduler.
         barriers=barriers,
         position_id=int(prefill.pos_id_token_1.max().item()),
         # --- weights -----------------------------------------------------------
@@ -195,7 +195,7 @@ def preprocess_decode(
         attn_out=buf(hidden_size),
         attn_out_intermediates=buf32([n_heads, num_partials, head_dim]),
         attn_lse_intermediates=buf32([n_heads, num_partials]),
-        # D2: all of the following were lazily allocated per decode step on A100.
+        # Pre-allocate all decode scratch buffers.
         normed_hidden_states=buf(hidden_size),
         shared_expert_silu_out=buf(shared_intermediate),
         shared_out=buf(hidden_size),
@@ -210,7 +210,7 @@ def preprocess_decode(
         logits=buf(vocab_size),
     )
 
-    # D5 + D2 guard: fail loudly here rather than let a None reach the kernel.
+    # Verify every required decode tensor is allocated, contiguous, and on device.
     for name in DECODE_ALLOCATED_FIELDS:
         value = getattr(globs, name)
         if value is None:

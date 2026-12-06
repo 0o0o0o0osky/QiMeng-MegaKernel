@@ -2,29 +2,24 @@
 from qimeng_megakernel.models.instruction import Instruction
 from dataclasses import dataclass
 
-# All serialized output-block indices are consumed directly by native 16-row
-# TMA/matvec pipelines. Keep this output block independent from higher-level head sizes.
+from ..model_config import Qwen3Config
+
 TILE_M_GRANULARITY = 1
 TILE_N_GRANULARITY = 16
 RMS_QKV_BLOCK_SIZE = TILE_N_GRANULARITY
+OPROJ_BLOCK_SIZE = 8
 
 # Attention Op2 keeps QKNorm+RoPE/cache preparation inside the attention opcode,
-# but exactly one split partial owns that prologue for each Q head.
+# and partial zero publishes the prepared queries and current KV globally.
 ATTENTION_PREPARE_PRODUCER_PARTIAL = 0
 
-# Native DownProj splits the 3072-column reduction into three 1024-column segments.
-# ``split_K_idx`` is serialized at word[5] and is part of the instruction ABI.
-NUM_DOWNPROJ_SPLIT_K = 3
-SPLIT_K_GRANULARITY = 1024
-
-# UpGate produces one 16-element block at a time.  Each DownProj split reads
-# exactly one 1024-element slice, so the dependency is three independent
-# 64-block buckets rather than one device-wide 192-block barrier.
-UPGATE_SIGNAL_BUCKETS = NUM_DOWNPROJ_SPLIT_K
+# A DownProj tile owns the full K reduction and eight independent outputs.
+DOWNPROJ_BLOCK_SIZE = 8
+NUM_DOWNPROJ_SPLIT_K = 1
+SPLIT_K_GRANULARITY = Qwen3Config.intermediate_size
 UPGATE_BLOCKS_PER_SIGNAL_BUCKET = SPLIT_K_GRANULARITY // TILE_N_GRANULARITY
-assert SPLIT_K_GRANULARITY % TILE_N_GRANULARITY == 0
 
-# Python mirror of decode_kernel/instruction_list.cuh::BARRIER_ROW. Only the
+# Mirrors the opcode-to-row mapping in decode_kernel/include/core.cuh. Only the
 # seven opcodes in this instruction layout may be mapped; validating the bounds keeps
 # malformed instructions from silently indexing an unrelated barrier row.
 FIRST_OPCODE = 1
@@ -114,7 +109,7 @@ class OProj_GEMV_Residual(Instruction):
     tile_N_end_idx: int
     reduction_block_idx: int
     tile_M_granularity: int = TILE_M_GRANULARITY
-    tile_N_granularity: int = TILE_N_GRANULARITY
+    tile_N_granularity: int = OPROJ_BLOCK_SIZE
 
     @classmethod
     def opcode(cls) -> int:
@@ -145,14 +140,14 @@ class RMS_UpGateProj_GEMV_SiLU(Instruction):
 
 @dataclass
 class DownProj_GEMV_Residual(Instruction):
-    """Down proj GEMV residual over one of three native split-K segments."""
+    """Down proj GEMV residual over the complete intermediate dimension."""
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
     tile_N_end_idx: int
     split_K_idx: int
     tile_M_granularity: int = TILE_M_GRANULARITY
-    tile_N_granularity: int = TILE_N_GRANULARITY
+    tile_N_granularity: int = DOWNPROJ_BLOCK_SIZE
     split_K_granularity: int = SPLIT_K_GRANULARITY
 
     @classmethod

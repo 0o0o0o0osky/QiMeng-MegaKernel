@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 
+from qimeng_megakernel.models.LLM import cuda_prefill
 from qimeng_megakernel.models.LLM.prefill import InferenceConfig, PrefillOutput
 from qimeng_megakernel.models.LLM.llama.preprocess import _interleave_k_cache
 from qimeng_megakernel.models.LLM.qwen.preprocess import _stack_qwen2_weights_from_hf
@@ -16,6 +17,15 @@ from qimeng_megakernel.models.LLM.qwen.qwen2_5__3b.H100.single_batch.decode_sche
 from qimeng_megakernel.models.LLM.qwen.qwen2_5__3b.H100.single_batch.decode_schedule.model_config import Qwen2Config
 from qimeng_megakernel.models.LLM.qwen.qwen2_5__3b.H100.single_batch.decode_schedule.fused import layer_scheduler as fused_layer
 from qimeng_megakernel.models.LLM.qwen.qwen2_5__3b.H100.single_batch.decode_schedule.fused import operations as fused_ops
+
+from .multi_batch.decode_schedule.globs import (
+    ATTN_PARTIALS_SHAPE,
+    BATCH_CAPACITY,
+    MAX_BATCH_SIZE,
+    MK_BARRIER_SHAPE,
+    PACKED_ACTIVATIONS_SHAPE,
+    Globals as MultiBatchGlobals,
+)
 
 
 def _get_sm_count(device):
@@ -96,6 +106,110 @@ def _build_globs_for_prefill_from_weights(
     )
 
 
+def _build_multi_batch_globs(
+    weights: dict[str, torch.Tensor],
+    batch_size: int,
+    prompt_len: int,
+    max_new_tokens: int | None,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> MultiBatchGlobals:
+    cfg = Qwen2Config
+    nheads, nkv, head_dim = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+    layers, hidden = cfg.num_hidden_layers, cfg.hidden_size
+    capacity = prompt_len + max(int(max_new_tokens or 0), 0)
+    max_attn = min(_get_sm_count(device), 132)
+
+    def zeros(shape, dt=dtype):
+        return torch.zeros(shape, device=device, dtype=dt)
+
+    buffers = {}
+    for name, width in (
+        ("hidden_states", hidden),
+        ("q_post_rope", hidden),
+        ("attn_out", hidden),
+        ("silu_out", cfg.intermediate_size),
+        ("logits", cfg.vocab_size),
+        ("attn_rms_out", hidden),
+        ("mlp_rms_out", hidden),
+        ("lm_head_rms_out", hidden),
+    ):
+        backing = zeros((BATCH_CAPACITY, width))
+        buffers[name + "_backing"] = backing
+        buffers[name] = backing[:batch_size]
+
+    kv_shape = (layers, batch_size, capacity, nkv, head_dim)
+    partial_shape = (batch_size, nheads, max_attn)
+    return MultiBatchGlobals(
+        **{name: tensor.contiguous() if tensor is not None else None for name, tensor in weights.items()},
+        **buffers,
+        logical_batch_size=batch_size,
+        k_cache=zeros(kv_shape),
+        v_cache=zeros(kv_shape),
+        hidden_states_seq=zeros((batch_size, prompt_len, hidden)),
+        prefill_q_seq=zeros((batch_size, prompt_len, nheads, head_dim)),
+        attn_out_intermediates=zeros((*partial_shape, head_dim), torch.float32),
+        attn_lse_intermediates=zeros(partial_shape, torch.float32),
+        attn_partial_valid=zeros(partial_shape, torch.bool),
+        barriers=zeros((layers, 10, (nheads + 2 * nkv) * batch_size), torch.int32),
+        packed_activations=zeros(PACKED_ACTIVATIONS_SHAPE),
+        attn_partials=zeros(ATTN_PARTIALS_SHAPE, torch.float32),
+        mk_barriers=zeros(MK_BARRIER_SHAPE, torch.int32),
+    )
+
+
+def _run_multi_batch_prefill(
+    weights: dict[str, torch.Tensor],
+    model_config: dict[str, Any],
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    tokenizer: Any,
+    max_new_tokens: int | None,
+    dtype: torch.dtype,
+) -> PrefillOutput:
+    Qwen2Config.update_from_dict(model_config)
+    batch_size, prompt_len = input_ids.shape
+    device = input_ids.device
+    g = _build_multi_batch_globs(weights, batch_size, prompt_len, max_new_tokens, device, dtype)
+    torch.index_select(
+        g.embed_tokens, 0, input_ids.reshape(-1),
+        out=g.hidden_states_seq.view(-1, Qwen2Config.hidden_size),
+    )
+    lengths = attention_mask.sum(dim=-1, dtype=torch.long)
+    if cuda_prefill.can_use_dense_cuda_prefill(g, device, head_dim=Qwen2Config.head_dim):
+        cuda_prefill.run_dense_cuda_prefill(g, lengths, rms_norm_eps=Qwen2Config.rms_norm_eps)
+    else:
+        g.attn_out_seq = torch.empty_like(g.hidden_states_seq)
+        for row, length in enumerate(lengths.tolist()):
+            view = g.row_view(row)
+            view.hidden_states_seq = view.hidden_states_seq[:length]
+            view.prefill_q_seq = view.prefill_q_seq[:length]
+            for layer in range(Qwen2Config.num_hidden_layers):
+                fused_layer.run_fused_prefill_layer(view, layer, length)
+            view.hidden_states.copy_(view.hidden_states_seq[length - 1])
+            fused_ops.fused_rms_lmhead_gemv(view)
+
+    g.position_ids = lengths.clone()
+    g.position_id = int(lengths.max().item())
+    g.kv_lengths = lengths + 1
+    g.active_mask = torch.ones(batch_size, dtype=torch.bool, device=device)
+    g.eos_reached = torch.zeros_like(g.active_mask)
+    g.last_generated_tokens = torch.zeros_like(lengths)
+    g.eos_token_id = tokenizer.eos_token_id
+    return PrefillOutput(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        prompt_lens=lengths,
+        logits=g.logits.unsqueeze(1),
+        past_key_values=(g.k_cache, g.v_cache),
+        first_gen_token=g.logits.argmax(dim=-1, keepdim=True),
+        pos_id_token_1=lengths.unsqueeze(1),
+        kv_seq_len_before=lengths,
+        kv_seq_len_after=g.kv_lengths.clone(),
+        globs=g,
+    )
+
+
 @torch.inference_mode()
 def run_fused_prefill(
     config: InferenceConfig,
@@ -134,10 +248,10 @@ def run_fused_prefill(
     # Resolve once: use disk path for both tokenizer and weights when available
     disk_path = _resolve_to_disk_path(config.model)
     if tokenizer is None:
-        from transformers import AutoTokenizer
         load_path = disk_path if disk_path is not None else config.model
-        kw = {"local_files_only": True} if disk_path is not None else {}
-        tokenizer = AutoTokenizer.from_pretrained(load_path, **kw)
+        tokenizer = cuda_prefill.load_or_get_tokenizer(
+            load_path, local_files_only=disk_path is not None
+        )
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
@@ -154,16 +268,21 @@ def run_fused_prefill(
     attention_mask = tok["attention_mask"].to(device)
 
     batch_size, prompt_len = input_ids.shape[0], input_ids.shape[1]
-    if batch_size != 1:
-        raise NotImplementedError("fused prefill only supports batch size 1")
+    if not 1 <= batch_size <= MAX_BATCH_SIZE:
+        raise NotImplementedError(f"H100 fused prefill supports batch sizes 1 through {MAX_BATCH_SIZE}")
+    if batch_size > 1 and not tok["attention_mask"].any(dim=-1).all():
+        raise ValueError("Every multi-batch prompt must contain at least one token")
 
     dtype = _dtype_from_str(config.torch_dtype)
     if dtype == "auto":
         dtype = torch.bfloat16
 
     if disk_path is not None and _can_load_from_disk(disk_path):
-        config_dict, weights = qwen_load_weights.load_qwen2_weights_from_disk(
-            disk_path, device=device, dtype=dtype
+        config_dict, weights = cuda_prefill.load_or_get_disk_weights(
+            qwen_load_weights.load_qwen2_weights_from_disk,
+            disk_path,
+            device=device,
+            dtype=dtype,
         )
     else:
         model = get_or_load_hf_model(config.model, device=config.device, torch_dtype=dtype)
@@ -182,6 +301,11 @@ def run_fused_prefill(
         del model
         torch.cuda.empty_cache()
 
+    if batch_size > 1:
+        return _run_multi_batch_prefill(
+            weights, config_dict, input_ids, attention_mask, tokenizer, max_new_tokens, dtype
+        )
+
     globs = _build_globs_for_prefill_from_weights(
         weights, config_dict, prompt_len, device, dtype, max_new_tokens=max_new_tokens
     )
@@ -190,14 +314,19 @@ def run_fused_prefill(
         weights["embed_tokens"][input_ids.squeeze(0)].to(globs.hidden_states_seq.dtype)
     )
 
-    for layer_idx in range(Qwen2Config.num_hidden_layers):
-        fused_layer.run_fused_prefill_layer(globs, layer_idx, prompt_len)
+    prompt_lens = attention_mask.sum(dim=-1)
+    if cuda_prefill.can_use_dense_cuda_prefill(globs, device, head_dim=Qwen2Config.head_dim):
+        cuda_prefill.run_dense_cuda_prefill(
+            globs, prompt_lens, rms_norm_eps=Qwen2Config.rms_norm_eps
+        )
+    else:
+        for layer_idx in range(Qwen2Config.num_hidden_layers):
+            fused_layer.run_fused_prefill_layer(globs, layer_idx, prompt_len)
 
-    globs.hidden_states.copy_(globs.hidden_states_seq[prompt_len - 1].to(globs.hidden_states.dtype))
-    fused_ops.fused_rms_lmhead_gemv(globs)
+        globs.hidden_states.copy_(globs.hidden_states_seq[prompt_len - 1].to(globs.hidden_states.dtype))
+        fused_ops.fused_rms_lmhead_gemv(globs)
 
     logits = globs.logits.unsqueeze(0).unsqueeze(0)
-    prompt_lens = attention_mask.sum(dim=-1)
     first_gen_token = torch.argmax(globs.logits, dim=-1).unsqueeze(0).unsqueeze(-1)
     pos_id_token_1 = prompt_lens.to(dtype=torch.long).unsqueeze(1)
     kv_seq_len_before = prompt_lens.to(dtype=torch.long)

@@ -1,166 +1,128 @@
+#pragma once
+
+#include "include/gemv/bulk_gemv.cuh"
 #include "instruction_list.cuh"
-#include "utils.cuh"
 
-using namespace kittens;
-using namespace megakernel;
+// ============================================================================
+// rms_upgate_gemv_silu.cu: Hopper RMSNorm + Up/Gate bulk GEMV +
+// SiLU multiply for Llama-3.2-3B with bucketed DownProj Split-K signaling.
+// ============================================================================
 
-using globals = llama_3b_globals;
+namespace llama3b {
 
-template <typename Config, typename Globals> struct rms_upgate_silu {
-    static constexpr int opcode = OPCODE_RMS_UPGATE_SILU;
-    static constexpr int prev_opcode = OPCODE_O_PROJ_RESIDUAL;
-    static constexpr int EXPECTED_ARRIVAL_COUNT =
-        Globals::hidden_dim / Globals::matvec_block_size;
+template <class Config, class Step>
+struct RmsUpGateOp {
+    static constexpr int opcode = UpGate;
+    static constexpr bool publishes_barrier = false;
 
-    // [opcode, layer_idx, tile_M_idx, len(tile_N_block_idxs), block0, block1, ...]
-    struct parsed_instruction {
-        int layer_idx, num_blocks, iters;
-        int *block_idxs;
-        __device__ inline parsed_instruction(
-            typename Config::instruction_t &instruction) {
-            layer_idx = instruction[1];
-            num_blocks = instruction[3];
-            iters = 2 * num_blocks;
-            block_idxs = instruction + 4;
-        }
-        __device__ inline parsed_instruction(megakernel::state<Config> &s)
-            : parsed_instruction(s.instruction()) {}
+    static constexpr int kStageBytes = kTile * kHidden * sizeof(bf16);  // 96 KiB
+
+    struct alignas(128) scratchpad {
+        alignas(128) unsigned char stages[2 * kStageBytes];
+        alignas(16) bf16 act_bf16[kHidden];
+        alignas(16) float rms_partials[Config::NUM_WARPS];
+        qimeng_megakernel::hopper::gemv::UnhintedBulkTiles<kStageBytes> buf;
     };
 
-    struct pipeline_specifics {
-        static __device__ inline void gmem_wait(const Globals &g,
-                                                megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            megakernel::mk_barrier_wait(
-                (volatile int32_t *)&g.Bar[{inst.layer_idx,
-                                             BARRIER_ROW(prev_opcode), 0}],
-                EXPECTED_ARRIVAL_COUNT);
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+using qimeng_megakernel::hopper::gemv::UnhintedBulkTiles;
+        using qimeng_megakernel::hopper::gemv::dot_bf16_smem;
+        using qimeng_megakernel::hopper::gemv::load_vec_bf16_smem;
+        using qimeng_megakernel::hopper::gemv::rmsnorm_inplace_smem;
+
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
+
+        // Slot 1: Parse & bounds validation.
+        // [opcode, layer_idx, tile_M_idx, num_blocks, block0, block1, ...]
+        const int layer = ins[1];
+        const int count = ins[3];
+        if (unsigned(layer) >= unsigned(kLayers) || ins[2] != 0 ||
+            count < 0 || count > kInstructionWidth - 4) {
+            asm volatile("trap;");
         }
 
-        static __device__ inline void
-        load_iter(megakernel::state<Config> &s, const globals &g, parsed_instruction &inst,
-                  int iter, int col_idx, kittens::st_bf<16, 512> &weight_chunk,
-                  kittens::semaphore &sem) {
-            auto block_idx = inst.block_idxs[iter / 2];
-            if (iter % 2 == 0) {
-                kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                    weight_chunk, g.up_weights,
-                    {inst.layer_idx, block_idx, col_idx}, sem);
-            } else {
-                kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                    weight_chunk, g.gate_weights,
-                    {inst.layer_idx, block_idx, col_idx}, sem);
+        const size_t layer_off = size_t(layer) * kIntermediate * kHidden;
+        const bf16 *up_base = g.up_weights.raw_ptr + layer_off;
+        const bf16 *gate_base = g.gate_weights.raw_ptr + layer_off;
+
+        auto load_block = [&](int stage, const bf16 *base, int block) {
+            if (unsigned(block) >= unsigned(kIntermediate / kTile)) {
+                asm volatile("trap;");
+            }
+            sp.buf.load(sp.stages, stage, base + size_t(block) * kTile * kHidden,
+                        kTile * kHidden);
+        };
+
+        // Slot 2: Pre-wait weight / norm preload + upstream OProj wait.
+        sp.buf.init();
+        if (count > 0) {
+            load_block(0, up_base, ins[4]);
+        }
+        load_vec_bf16_smem<kHidden, Config::NUM_THREADS>(
+            sp.act_bf16, g.mlp_norm_weights.raw_ptr + size_t(layer) * kHidden);
+        megakernel::await_count(
+            g.counter(layer, BARRIER_ROW(OProj), 0), kHidden / kTile);
+
+        // Slot 3: Pre-Fusion (cooperative in-place RMSNorm in SMEM).
+        rmsnorm_inplace_smem<kHidden, Config::NUM_THREADS>(
+            sp.act_bf16, g.hidden_states.raw_ptr, sp.rms_partials, g.rms_norm_eps);
+
+        // Slot 4 & 5: Interleaved double-buffered Up (stage 0) / Gate (stage 1) GEMV + SiLU.
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+
+        for (int b = 0; b < count; ++b) {
+            const int block = ins[4 + b];
+            const int phase = b & 1;
+
+            // Stream gate[b] into stage 1 while computing up[b] from stage 0.
+            load_block(1, gate_base, block);
+            sp.buf.wait(0, phase);
+            const bf16 *up_w = UnhintedBulkTiles<kStageBytes>::stage_ptr(sp.stages, 0);
+            const float up_val = dot_bf16_smem<kHidden>(
+                sp.act_bf16, up_w + size_t(warp) * kHidden);
+            __syncthreads();
+
+            // Stream up[b+1] into stage 0 while computing gate[b] from stage 1.
+            if (b + 1 < count) {
+                load_block(0, up_base, ins[4 + b + 1]);
+            }
+            sp.buf.wait(1, phase);
+            const bf16 *gate_w = UnhintedBulkTiles<kStageBytes>::stage_ptr(sp.stages, 1);
+            const float gate_val = dot_bf16_smem<kHidden>(
+                sp.act_bf16, gate_w + size_t(warp) * kHidden);
+            if (lane == 0) {
+                const float silu = gate_val / (1.0f + __expf(-gate_val));
+                g.silu_out.raw_ptr[block * kTile + warp] = __float2bfloat16_rn(silu * up_val);
+            }
+            if (b + 1 < count) {
+                __syncthreads();
             }
         }
 
-        static __device__ inline void store(megakernel::state<Config> &s, const Globals &g,
-                                            parsed_instruction &inst,
-                                            int output_idx, int output_stage) {
-            if (output_idx % 2 == 0) {
-                return;
+        // Slot 6: Publish per-bucket counts & invalidate mbarriers.
+        __syncthreads();
+        if (threadIdx.x == 0 && count > 0) {
+            int bucket = ins[4] / kUpGateBucketTiles;
+            int run_count = 1;
+            for (int i = 1; i < count; ++i) {
+                const int next = ins[4 + i] / kUpGateBucketTiles;
+                if (next == bucket) {
+                    ++run_count;
+                } else {
+                    megakernel::publish_count_lane(
+                        g.counter(layer, BARRIER_ROW(opcode), bucket), run_count);
+                    bucket = next;
+                    run_count = 1;
+                }
             }
-
-            auto true_output_idx = output_idx / 2;
-
-            auto prev_output_idx = (output_idx - 1);
-            auto prev_output_stage = prev_output_idx % 2;
-
-            int block_idx = inst.block_idxs[true_output_idx];
-
-            uint8_t *output_scratch_start =
-                pipeline::get_output_start(s, output_stage);
-            uint8_t *prev_output_scratch_start =
-                pipeline::get_output_start(s, prev_output_stage);
-
-            kittens::sv_bf<16> &out_smem =
-                *reinterpret_cast<kittens::sv_bf<16> *>(output_scratch_start);
-
-            kittens::rv_fl<16> up_out, gate_out, gate_scratch;
-
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(
-                prev_output_scratch_start, up_out);
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(
-                output_scratch_start, gate_out);
-
-            // neg
-            kittens::warp::mul(gate_scratch, gate_out, -1.f);
-            kittens::warp::exp(gate_scratch, gate_scratch);
-            kittens::warp::add(gate_scratch, gate_scratch, 1.f);
-            kittens::warp::div(gate_out, gate_out, gate_scratch);
-
-            kittens::warp::mul(gate_out, up_out, gate_out);
-
-            kittens::warp::sync();
-
-            kittens::warp::store(out_smem, gate_out);
-
-            kittens::warp::sync();
-
-            if (kittens::laneid() == 0) {
-                kittens::tma::store_async<cache_policy::EVICT_LAST>(g.silu_out, out_smem,
-                                                           {block_idx});
-                kittens::tma::store_async_wait();
-
-                // TMA completion makes the async-proxy write complete; bridge
-                // it before the downstream generic warp::load observes the
-                // matching bucket counter.
-                asm volatile("fence.proxy.async.global;" ::: "memory");
-
-                parsed_instruction inst{s};
-                atomicAdd(
-                    &g.Bar[{inst.layer_idx, BARRIER_ROW(opcode),
-                            block_idx /
-                                LLAMA_3B_UPGATE_BLOCKS_PER_FULL_BUCKET}],
-                    1);
-            }
-
-            kittens::warp::sync();
+            megakernel::publish_count_lane(
+                g.counter(layer, BARRIER_ROW(opcode), bucket), run_count);
         }
-    };
-
-    using pipeline =
-        rms_matvec_pipeline<Config, Globals, parsed_instruction,
-                            pipeline_specifics, &Globals::hidden_states,
-                            &Globals::mlp_norm_weights>;
-    static_assert(pipeline::OUTPUT_PIPELINE_STAGES == 2);
-
-    struct controller {
-        static __device__ int
-        release_lid(const Globals &g,
-                    typename Config::instruction_t &instruction, int &query) {
-            return pipeline::release_lid(g, instruction, query);
-        }
-        static __device__ int init_semaphores(const Globals &g,
-                                              megakernel::state<Config> &s) {
-            return pipeline::init_semaphores(s);
-        }
-    };
-
-    struct loader {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            pipeline::loader_loop(s, g, inst.layer_idx);
-        }
-    };
-
-    struct launcher {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::launcher_loop(s, g);
-        }
-    };
-
-    struct consumer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::consumer_loop(s, g);
-        }
-    };
-
-    struct storer {
-
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::storer_loop<2>(s, g);
-        }
-    };
+        sp.buf.inval();
+        return 0;
+    }
 };
+
+}  // namespace llama3b

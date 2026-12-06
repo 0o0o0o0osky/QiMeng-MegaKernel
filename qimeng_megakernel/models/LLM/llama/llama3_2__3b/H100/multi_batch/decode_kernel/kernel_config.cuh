@@ -1,0 +1,12 @@
+#pragma once
+
+namespace llama_mb {
+
+struct h100_mb16_config {
+    static constexpr int INSTRUCTION_WIDTH = 32;
+    static constexpr int NUM_THREADS = 256;
+    // One resident worker per SM. The scratch region is shared across all ops.
+    static constexpr int DYNAMIC_SHARED_MEMORY = 48 * 1024;
+};
+
+}  // namespace llama_mb

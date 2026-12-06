@@ -5,9 +5,15 @@ from typing import Any
 
 import torch
 
+from qimeng_megakernel.models.LLM import cuda_prefill
 from qimeng_megakernel.models.LLM.prefill import InferenceConfig, PrefillOutput
 from qimeng_megakernel.models.LLM.llama.preprocess import _interleave_k_cache
 from qimeng_megakernel.models.LLM.qwen import load_weights as qwen_load_weights
+from .multi_batch.decode_schedule.globs import (
+    BATCH_CAPACITY,
+    MK_BARRIER_SHAPE,
+    Globals as MultiBatchGlobals,
+)
 from qimeng_megakernel.models.LLM.qwen.qwen3__0_6b.H100.single_batch.decode_schedule.globs import Globals
 from qimeng_megakernel.models.LLM.qwen.qwen3__0_6b.H100.single_batch.decode_schedule.model_config import (
     QWEN3_H100_ATTENTION_INTERMEDIATE_COLS,
@@ -24,7 +30,11 @@ def _build_globs_for_prefill_from_weights(
     device: torch.device,
     dtype: torch.dtype,
     max_new_tokens: int | None = None,
+    *,
+    batch_size: int = 1,
 ) -> Globals:
+    if not 1 <= batch_size <= BATCH_CAPACITY:
+        raise ValueError(f"Qwen3 H100 supports batch sizes 1 through {BATCH_CAPACITY}")
     Qwen3Config.update_from_dict(config)
     nlayers = config["num_hidden_layers"]
     nheads = config["num_attention_heads"]
@@ -40,13 +50,14 @@ def _build_globs_for_prefill_from_weights(
     # central decode intentionally reuses prefill.globs without preprocessing.
     cache_dtype = torch.bfloat16
     k_cache = torch.zeros(
-        (nlayers, 1, kv_seq_len, nkv, head_dim),
+        (nlayers, batch_size, kv_seq_len, nkv, head_dim),
         device=device,
         dtype=cache_dtype,
     )
-    k_cache = _interleave_k_cache(k_cache, head_dim).contiguous()
+    if batch_size == 1:
+        k_cache = _interleave_k_cache(k_cache, head_dim).contiguous()
     v_cache = torch.zeros(
-        (nlayers, 1, kv_seq_len, nkv, head_dim),
+        (nlayers, batch_size, kv_seq_len, nkv, head_dim),
         device=device,
         dtype=cache_dtype,
     ).contiguous()
@@ -57,7 +68,7 @@ def _build_globs_for_prefill_from_weights(
     def buf32(shape):
         return torch.zeros(shape, device=device, dtype=torch.float32)
 
-    return Globals(
+    common = dict(
         position_id=0,
         k_cache=k_cache,
         v_cache=v_cache,
@@ -76,6 +87,38 @@ def _build_globs_for_prefill_from_weights(
         embed_tokens=weights["embed_tokens"].contiguous(),
         rope_cos=weights["rope_cos"].contiguous(),
         rope_sin=weights["rope_sin"].contiguous(),
+    )
+    if batch_size > 1:
+        attn_dim = nheads * head_dim
+        widths = {
+            "hidden_states": hidden_size, "q_post_rope": attn_dim, "attn_out": attn_dim,
+            "silu_out": intermediate_size, "logits": vocab_size, "attn_rms_out": hidden_size,
+            "mlp_rms_out": hidden_size, "lm_head_rms_out": hidden_size,
+        }
+        buffers = {}
+        for name, width in widths.items():
+            backing = buf((BATCH_CAPACITY, width))
+            buffers[name + "_backing"] = backing
+            buffers[name] = backing[:batch_size]
+        dec_shape = (nlayers, BATCH_CAPACITY, nkv, kv_seq_len, head_dim)
+        # Even with one live row, the logical PyVM schedules at most 132 / 8 partials.
+        partial_shape = (batch_size, nheads, 132 // nkv)
+        return MultiBatchGlobals(
+            **common, **buffers, logical_batch_size=batch_size,
+            qkv_raw=buf((batch_size, Qwen3Config.qkv_out_dim)),
+            k_cache_decode=buf(dec_shape, cache_dtype), v_cache_decode=buf(dec_shape, cache_dtype),
+            hidden_states_seq=buf((batch_size, prompt_len, hidden_size)),
+            prefill_q_seq=buf((batch_size, prompt_len, nheads, head_dim)),
+            attn_out_intermediates=buf32((*partial_shape, head_dim)),
+            attn_lse_intermediates=buf32(partial_shape),
+            attn_partial_valid=buf(partial_shape, torch.bool),
+            down_partials=buf32((4, BATCH_CAPACITY, hidden_size)),
+            mk_barriers=buf(MK_BARRIER_SHAPE, torch.int32),
+            barriers=buf((nlayers, 10, batch_size * (nheads + 2 * nkv)), torch.int32),
+        )
+
+    return Globals(
+        **common,
         hidden_states=buf(hidden_size),
         qkv_raw=buf(nheads * head_dim + 2 * nkv * head_dim),
         q_post_rope=buf(nheads * head_dim),
@@ -138,9 +181,9 @@ def run_fused_prefill(
         )
 
     if tokenizer is None:
-        from transformers import AutoTokenizer
-
-        tokenizer = AutoTokenizer.from_pretrained(disk_path, local_files_only=True)
+        tokenizer = cuda_prefill.load_or_get_tokenizer(
+            disk_path, local_files_only=True
+        )
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
@@ -157,34 +200,66 @@ def run_fused_prefill(
     attention_mask = tok["attention_mask"].to(device)
 
     batch_size, prompt_len = input_ids.shape[0], input_ids.shape[1]
-    if batch_size != 1:
-        raise NotImplementedError("fused prefill only supports batch size 1")
+    if not 1 <= batch_size <= BATCH_CAPACITY:
+        raise ValueError(f"Qwen3 H100 supports batch sizes 1 through {BATCH_CAPACITY}")
 
     dtype = _dtype_from_str(config.torch_dtype)
     if dtype == "auto":
         dtype = torch.bfloat16
 
     dtype = dtype or torch.bfloat16
-    config_dict, weights = qwen_load_weights.load_qwen3_weights_from_disk(
-        disk_path, device=device, dtype=dtype
+    config_dict, weights = cuda_prefill.load_or_get_disk_weights(
+        qwen_load_weights.load_qwen3_weights_from_disk,
+        disk_path,
+        device=device,
+        dtype=dtype,
     )
 
     globs = _build_globs_for_prefill_from_weights(
-        weights, config_dict, prompt_len, device, dtype, max_new_tokens=max_new_tokens
+        weights, config_dict, prompt_len, device, dtype, max_new_tokens=max_new_tokens, batch_size=batch_size
     )
     globs.hidden_states_seq.copy_(
         weights["embed_tokens"][input_ids.squeeze(0)].to(globs.hidden_states_seq.dtype)
     )
 
-    for layer_idx in range(Qwen3Config.num_hidden_layers):
-        fused_layer.run_fused_prefill_layer(globs, layer_idx, prompt_len)
-
-    globs.hidden_states.copy_(globs.hidden_states_seq[prompt_len - 1].to(globs.hidden_states.dtype))
-    fused_ops.fused_rms_lmhead_gemv(globs)
-
-    logits = globs.logits.unsqueeze(0).unsqueeze(0)
     prompt_lens = attention_mask.sum(dim=-1)
-    first_gen_token = torch.argmax(globs.logits, dim=-1).unsqueeze(0).unsqueeze(-1)
+    if cuda_prefill.can_use_dense_cuda_prefill(globs, device, head_dim=Qwen3Config.head_dim):
+        cuda_prefill.run_dense_cuda_prefill(
+            globs, prompt_lens, rms_norm_eps=Qwen3Config.rms_norm_eps
+        )
+    elif batch_size == 1:
+        for layer_idx in range(Qwen3Config.num_hidden_layers):
+            fused_layer.run_fused_prefill_layer(globs, layer_idx, prompt_len)
+
+        globs.hidden_states.copy_(globs.hidden_states_seq[prompt_len - 1].to(globs.hidden_states.dtype))
+        fused_ops.fused_rms_lmhead_gemv(globs)
+    else:
+        from .multi_batch.decode_schedule.fused.layer_scheduler import row_view
+
+        for b, length in enumerate(prompt_lens.tolist()):
+            row = row_view(globs, b)
+            row.hidden_states_seq = globs.hidden_states_seq[b, :length]
+            row.prefill_qkv_raw = torch.empty((length, Qwen3Config.qkv_out_dim), device=device, dtype=torch.float32)
+            row.prefill_q_seq = torch.empty((length, Qwen3Config.num_attention_heads, Qwen3Config.head_dim),
+                                           device=device, dtype=torch.float32)
+            row.attn_out_seq = torch.empty((length, row.attn_out.numel()), device=device, dtype=dtype)
+            for layer_idx in range(Qwen3Config.num_hidden_layers):
+                fused_layer.run_fused_prefill_layer(row, layer_idx, length)
+            row.hidden_states.copy_(row.hidden_states_seq[-1])
+            fused_ops.fused_rms_lmhead_gemv(row)
+        globs.k_cache_decode[:, :batch_size].copy_(globs.k_cache.transpose(2, 3))
+        globs.v_cache_decode[:, :batch_size].copy_(globs.v_cache.transpose(2, 3))
+
+    if batch_size > 1:
+        globs.position_ids = prompt_lens.clone()
+        globs.position_id = prompt_len
+        globs.kv_lengths = globs.position_ids + 1
+        globs.active_mask = torch.ones_like(prompt_lens, dtype=torch.bool)
+        globs.eos_reached = torch.zeros_like(globs.active_mask)
+        globs.last_generated_tokens = torch.zeros_like(prompt_lens)
+        globs.eos_token_id = tokenizer.eos_token_id
+    logits = globs.logits.view(batch_size, 1, -1)
+    first_gen_token = logits.argmax(dim=-1)
     pos_id_token_1 = prompt_lens.to(dtype=torch.long).unsqueeze(1)
     kv_seq_len_before = prompt_lens.to(dtype=torch.long)
     kv_seq_len_after = kv_seq_len_before + 1

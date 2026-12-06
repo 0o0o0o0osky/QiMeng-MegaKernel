@@ -1,12 +1,12 @@
 """Scheduler for Qwen1.5-MoE-A2.7B H100 single-batch decode.
 
-Per-layer instruction table (132 SMs, `num_partials = 8`):
+Per-layer instruction table (132 SMs, up to 8 attention partials):
 
     op  name                     formula                                count
     --  -----------------------  -------------------------------------  -----
      1  RMS_QKV_ROPE             split(6144/16 = 384 tiles, 132 SMs)      132
-     2  ATTN_PARTIAL             16 kv_head x 8 partial                   128
-     3  ATTN_REDUCTION           16 heads / 1 per instruction              16
+     2  ATTN_PARTIAL             16 KV heads × P                          16P
+     3  ATTN_REDUCTION           16 heads if P > 1, else bypassed       0 or 16
      4  O_PROJ_RESIDUAL          split(2048/16 = 128 tiles, 132 SMs)      128
      8  ROUTER_GEMV              1 per expert                              60
      9  ROUTER_SOFTMAX_TOPK      1                                          1
@@ -15,11 +15,11 @@ Per-layer instruction table (132 SMs, `num_partials = 8`):
     12  ROUTED_UPGATE_SILU       4 slots  x split(88 tiles, 33 SMs)       132
     13  ROUTED_DOWNPROJ          4 slots  x split(128 tiles, 33 SMs)      132
     14  MOE_COMBINE_COMMIT       1 per hidden tile                        128
-                                                             per layer   1121
+                                               per layer (P=8)           1121
 
     7  RMS_LMHEAD_GEMV  split(151936/16 = 9496 tiles, 132 SMs)            132  (once)
 
-    total = 24 * 1121 + 132 = 27036,  queue depth = ceil(27036 / 132) = 205
+    With P=8: 24 * 1121 + 132 = 27036 instructions, queue depth 205.
 
 Emission order is a strict topological order of the dependency DAG, and instructions are
 handed to SMs round-robin, which preserves that order inside every per-SM queue.  Since
@@ -28,6 +28,8 @@ topologically valid.
 """
 
 from dataclasses import fields
+from functools import lru_cache
+from struct import Struct
 
 import torch
 
@@ -51,9 +53,11 @@ from ..model_config import (
     BARRIER_SLOT_NORMED_HIDDEN,
     BARRIER_SLOT_ROUTER_LOGITS,
     BARRIER_SLOT_V_BASE,
+    MAX_PARTIALS,
     QwenMoeConfig,
-    get_num_partials_for_device,
     get_sm_count_for_device,
+    select_num_partials,
+    splitkv_wave_cap,
 )
 from .instruction_defs import (
     NUM_DOWNPROJ_SPLIT_K_SHARED,
@@ -74,10 +78,10 @@ from .instruction_defs import (
 )
 
 INTS_PER_INSTRUCTION = 32
+_PACK_INSTRUCTION = Struct(f"={INTS_PER_INSTRUCTION}i").pack
 ATTN_REDUCTION_SIZE = QwenMoeConfig.attn_reduction_size
-#: A `reduction_list` is serialized as [len, *items] after opcode + 3 scalar fields,
-#: and two trailing scalars follow it, hence the -5 headroom check.
-MAX_REDUCTION_LIST = min(INTS_PER_INSTRUCTION - 5, 27)
+# Opcode, three scalars, the list length, and two trailing scalars.
+MAX_REDUCTION_LIST = INTS_PER_INSTRUCTION - 7
 
 
 class NoOp(Instruction):
@@ -95,6 +99,8 @@ def _ceil_div(a: int, b: int) -> int:
 
 
 def _get_device(globs: Globals) -> torch.device:
+    if isinstance(globs.hidden_states, torch.Tensor):
+        return globs.hidden_states.device
     for field in fields(globs):
         value = getattr(globs, field.name)
         if isinstance(value, torch.Tensor):
@@ -103,8 +109,13 @@ def _get_device(globs: Globals) -> torch.device:
 
 
 def _get_sm_count(device: torch.device) -> int:
-    """Delegates to `model_config`: one place decides the SM count, as with num_partials."""
+    """Return the route SM count."""
     return get_sm_count_for_device(device)
+
+
+def pick_num_partials(sm_count: int, kv_len: int | None = None) -> int:
+    cap = min(MAX_PARTIALS, splitkv_wave_cap(sm_count), MAX_REDUCTION_LIST)
+    return cap if kv_len is None or kv_len <= 0 else min(cap, select_num_partials(kv_len))
 
 
 def _serialize_and_pad(instruction: Instruction) -> list[int]:
@@ -120,19 +131,28 @@ def _serialize_and_pad(instruction: Instruction) -> list[int]:
 def tensorize_instructions(
     globs: Globals, instruction_queues: list[list[Instruction]]
 ) -> torch.Tensor:
+    globs.instructions = _tensorize_queues(instruction_queues, _get_device(globs))
+    return globs.instructions
+
+
+def _tensorize_queues(
+    instruction_queues: list[list[Instruction]],
+    device: torch.device,
+) -> torch.Tensor:
     num_sms = len(instruction_queues)
     max_queue_len = max((len(q) for q in instruction_queues), default=0)
+    shape = (num_sms, max_queue_len, INTS_PER_INSTRUCTION)
+    if max_queue_len == 0:
+        return torch.empty(shape, dtype=torch.int32, device=device)
+    noop_bytes = _PACK_INSTRUCTION(*_serialize_and_pad(NoOp()))
+    packed = bytearray()
     for queue in instruction_queues:
-        queue.extend([NoOp()] * (max_queue_len - len(queue)))
-    flattened = []
-    for queue in instruction_queues:
-        flattened.extend(_serialize_and_pad(ins) for ins in queue)
-    device = _get_device(globs)
-    serialized = torch.tensor(flattened, dtype=torch.int32, device=device).view(
-        num_sms, -1, INTS_PER_INSTRUCTION
-    )
-    globs.instructions = serialized
-    return serialized
+        for ins in queue:
+            packed.extend(_PACK_INSTRUCTION(*_serialize_and_pad(ins)))
+        if len(queue) < max_queue_len:
+            packed.extend(noop_bytes * (max_queue_len - len(queue)))
+    # Pack the native int32 ABI in bulk before the single host-to-device copy.
+    return torch.frombuffer(packed, dtype=torch.int32).view(shape).to(device)
 
 
 def _split_n_tiles(num_n_tiles: int, sm_count: int) -> list[tuple[int, int]]:
@@ -207,22 +227,20 @@ def schedule_attention_split_kv(layer_idx: int, num_partials: int) -> list[Instr
 
 
 def schedule_attention_reduction(layer_idx: int, num_partials: int) -> list[Instruction]:
-    assert num_partials <= MAX_REDUCTION_LIST, (
+    assert 1 <= num_partials <= MAX_REDUCTION_LIST, (
         f"reduction_list of {num_partials} would overflow the 32-int instruction word"
     )
-    instructions: list[Instruction] = []
-    for head_start_idx in range(
-        0, QwenMoeConfig.num_attention_heads, ATTN_REDUCTION_SIZE
-    ):
-        instructions.append(
-            DecodeAttentionReduction(
-                layer_idx=layer_idx,
-                head_start_idx=head_start_idx,
-                num_partials=num_partials,
-                reduction_list=list(range(num_partials)),
-            )
+    return [
+        DecodeAttentionReduction(
+            layer_idx=layer_idx,
+            head_start_idx=head_start_idx,
+            num_partials=num_partials,
+            reduction_list=list(range(num_partials)),
         )
-    return instructions
+        for head_start_idx in range(
+            0, QwenMoeConfig.num_attention_heads, ATTN_REDUCTION_SIZE
+        )
+    ]
 
 
 def schedule_oproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
@@ -254,7 +272,7 @@ def schedule_router_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
     what matters is critical-path latency, because no routed-expert weight byte can be
     fetched until top-k resolves.  The redundancy that *does* matter -- 60 copies of the
     same RMSNorm -- is addressed by having instruction 0 publish `normed_hidden_states`
-    for opcodes 10 / 12 / 14 (module docstring D2 in `instruction_defs.py`).
+    for opcodes 10 / 12 / 14.
     """
     num_experts = QwenMoeConfig.num_experts
     worker_count = max(1, min(QwenMoeConfig.router_gemv_workers, num_experts))
@@ -287,11 +305,9 @@ def schedule_shared_upgate(layer_idx: int, sm_count: int) -> list[Instruction]:
                 tile_M_idx=0,
                 tile_N_start_idx=n_start,
                 tile_N_end_idx=n_end,
-                init_shared_out=1 if n_start == 0 else 0,
             )
         )
     assert _sum_tile_blocks(instructions) == QwenMoeConfig.num_shared_upgate_blocks
-    assert sum(ins.init_shared_out for ins in instructions) == 1
     return instructions
 
 
@@ -396,12 +412,8 @@ def schedule_lmhead_gemv(sm_count: int) -> list[Instruction]:
 # ---------------------------------------------------------------------------------
 
 
-def schedule_layer(layer_idx: int, sm_count: int, num_partials: int) -> list[Instruction]:
-    """One layer, in strict topological order."""
+def _schedule_after_attention(layer_idx: int, sm_count: int) -> list[Instruction]:
     instructions: list[Instruction] = []
-    instructions.extend(schedule_qkvproj_gemv(layer_idx, sm_count))
-    instructions.extend(schedule_attention_split_kv(layer_idx, num_partials))
-    instructions.extend(schedule_attention_reduction(layer_idx, num_partials))
     instructions.extend(schedule_oproj_gemv(layer_idx, sm_count))
     instructions.extend(schedule_router_gemv(layer_idx, sm_count))
     instructions.extend(schedule_router_softmax_topk(layer_idx))
@@ -413,15 +425,18 @@ def schedule_layer(layer_idx: int, sm_count: int, num_partials: int) -> list[Ins
     return instructions
 
 
-def build_instruction_list(
-    globs: Globals, num_layers: int | None = None
+def schedule_layer(layer_idx: int, sm_count: int, num_partials: int) -> list[Instruction]:
+    """One layer, in strict topological order."""
+    instructions = schedule_qkvproj_gemv(layer_idx, sm_count)
+    instructions.extend(schedule_attention_split_kv(layer_idx, num_partials))
+    instructions.extend(schedule_attention_reduction(layer_idx, num_partials))
+    instructions.extend(_schedule_after_attention(layer_idx, sm_count))
+    return instructions
+
+
+def _build_instruction_list(
+    sm_count: int, layers: int, num_partials: int,
 ) -> list[Instruction]:
-    device = _get_device(globs)
-    sm_count = _get_sm_count(device)
-    num_partials = get_num_partials_for_device(device)
-    layers = (
-        num_layers if num_layers is not None else QwenMoeConfig.num_hidden_layers
-    )
     instructions: list[Instruction] = []
     for layer_idx in range(layers):
         instructions.extend(schedule_layer(layer_idx, sm_count, num_partials))
@@ -430,22 +445,51 @@ def build_instruction_list(
     return instructions
 
 
+def build_instruction_list(
+    globs: Globals, num_layers: int | None = None
+) -> list[Instruction]:
+    """Build a flat instruction stream in dependency order for PyVM execution."""
+    sm_count = _get_sm_count(_get_device(globs))
+    layers = QwenMoeConfig.num_hidden_layers if num_layers is None else num_layers
+    return _build_instruction_list(sm_count, layers, pick_num_partials(sm_count))
+
+
 def build_instruction_queues(
     globs: Globals, num_layers: int | None = None
 ) -> list[list[Instruction]]:
-    device = _get_device(globs)
-    sm_count = _get_sm_count(device)
-    instructions = build_instruction_list(globs, num_layers=num_layers)
+    """Construct editable per-SM instruction queues."""
+    sm_count = _get_sm_count(_get_device(globs))
+    layers = QwenMoeConfig.num_hidden_layers if num_layers is None else num_layers
+    instructions = _build_instruction_list(sm_count, layers, pick_num_partials(sm_count))
     return _round_robin_assign_to_sms(instructions, sm_count)
 
 
+@lru_cache(maxsize=None)
+def _static_instructions(device: torch.device, sm_count: int) -> torch.Tensor:
+    instructions = _build_instruction_list(
+        sm_count, QwenMoeConfig.num_hidden_layers, pick_num_partials(sm_count)
+    )
+    queues = _round_robin_assign_to_sms(instructions, sm_count)
+    return _tensorize_queues(queues, device)
+
+
+def static_instructions(device: torch.device) -> torch.Tensor:
+    """Return the shared static program for a device, ready on every stream."""
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _static_instructions(device, _get_sm_count(device))
+
+
 def build(globs: Globals, num_layers: int | None = None) -> torch.Tensor:
-    queues = build_instruction_queues(globs, num_layers=num_layers)
-    return tensorize_instructions(globs, queues)
+    """Bind the read-only process-wide table. Explicit slices own their tensors."""
+    if num_layers is not None and num_layers != QwenMoeConfig.num_hidden_layers:
+        return tensorize_instructions(globs, build_instruction_queues(globs, num_layers))
+    globs.instructions = static_instructions(_get_device(globs))
+    return globs.instructions
 
 
 # ---------------------------------------------------------------------------------
-# Barrier model shared by the scheduler, PyVM, and native kernel audit.
+# Barrier model shared by the scheduler, PyVM, and CUDA kernel.
 #
 # `barrier_signals_of` / `barrier_waits_of` describe each instruction's
 # dependency edges. Schedule-shape tests verify that every wait is fully signalled.
@@ -463,9 +507,12 @@ def barrier_signals_of(ins: Instruction) -> list[tuple[int, int, int, int]]:
     elif op == 2:
         # MHA: GQA group == 1, so the Q head served equals the KV head index.
         gqa = QwenMoeConfig.num_attention_heads // QwenMoeConfig.num_key_value_heads
-        for i in range(gqa):
-            q_head = ins.kv_head_idx * gqa + i
-            out.append((ins.layer_idx, BARRIER_ROW_ATTN_PARTIAL, q_head, 1))
+        if ins.num_partials == 1:
+            out.append((ins.layer_idx, BARRIER_ROW_ATTN_REDUCTION, 0, gqa))
+        else:
+            for i in range(gqa):
+                q_head = ins.kv_head_idx * gqa + i
+                out.append((ins.layer_idx, BARRIER_ROW_ATTN_PARTIAL, q_head, 1))
     elif op == 3:
         out.append(
             (ins.layer_idx, BARRIER_ROW_ATTN_REDUCTION, 0, ATTN_REDUCTION_SIZE)
@@ -619,7 +666,7 @@ def barrier_waits_of(ins: Instruction) -> list[tuple[int, int, int, int]]:
             )
         )
     elif op == 10:
-        # D2: waiting on "normed_hidden_states published" transitively implies o_proj
+        # Waiting on "normed_hidden_states published" transitively implies o_proj
         # is complete, because opcode 8 waits on the full o_proj residual.
         out.append(
             (ins.layer_idx, BARRIER_ROW_ROUTER_GEMV, BARRIER_SLOT_NORMED_HIDDEN, 1)
@@ -681,13 +728,12 @@ def barrier_census(
     return signals, demands
 
 
-#: Every opcode that the H100 schedule actually emits, in emission order within a layer.
+#: Per-layer opcode order. P=1 omits opcode 3.
 EMITTED_OPCODES_PER_LAYER = (1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14)
 #: Emitted once, after the last layer.
 EMITTED_OPCODES_TERMINAL = (7,)
 
 #: Expected instruction count per opcode per layer on H100 (132 SMs, num_partials = 8).
-#: Asserted by `test_9_schedule_shape.py`; also the table L4 implements against.
 EXPECTED_COUNTS_PER_LAYER = {
     1: 132,
     2: 128,
@@ -713,6 +759,9 @@ __all__ = [
     "build",
     "build_instruction_list",
     "build_instruction_queues",
+    "pick_num_partials",
+    "select_num_partials",
+    "static_instructions",
     "tensorize_instructions",
     "schedule_layer",
     "schedule_qkvproj_gemv",

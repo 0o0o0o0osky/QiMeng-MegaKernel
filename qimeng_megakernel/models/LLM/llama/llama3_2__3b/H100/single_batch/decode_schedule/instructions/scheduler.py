@@ -1,16 +1,12 @@
-import math
+"""Instruction scheduling for the Llama 3.2 3B H100 single-batch route."""
 from dataclasses import dataclass, fields
+from functools import lru_cache
 
 import torch
 
 from qimeng_megakernel.models.instruction import Instruction
 from ..globs import Globals
-from ..model_config import (
-    ATTENTION_REDUCTION_LIST_CAPACITY,
-    H100_SM_COUNT,
-    LlamaConfig,
-    attention_num_partials,
-)
+from ..model_config import H100_SM_COUNT, LlamaConfig, MAX_PARTIALS, select_num_partials
 from .instruction_defs import (
     RMS_QKVProj_GEMV_RoPE,
     DecodeAttentionSplitKV,
@@ -20,18 +16,14 @@ from .instruction_defs import (
     DownProj_GEMV_Residual,
     RMS_LMHead_GEMV,
     TILE_N_GRANULARITY,
-    DOWNPROJ_SPLIT_K_SIZES,
     NUM_DOWNPROJ_SPLIT_K,
 )
 
 INTS_PER_INSTRUCTION = 32
 ATTN_REDUCTION_SIZE = 4
 MAX_TILE_BLOCKS_PER_INSTRUCTION = INTS_PER_INSTRUCTION - 6
-MAX_REDUCTION_LIST = ATTENTION_REDUCTION_LIST_CAPACITY
-if MAX_REDUCTION_LIST != INTS_PER_INSTRUCTION - 5:
-    raise RuntimeError("attention reduction-list capacity drifted from its instruction ABI")
-# num_partials so that num_heads * num_partials ~ sm_count (keep SMs busy)
-# num_partials = ceil(sm_count / num_attention_heads), e.g. 132/24 -> 6 -> 144 tasks
+# Five prefix words and two reduction-output fields flank the list.
+MAX_REDUCTION_LIST = INTS_PER_INSTRUCTION - 7
 
 
 @dataclass
@@ -55,6 +47,8 @@ def _assert_div(a: int, b: int) -> int:
 
 
 def _get_device(globs: Globals) -> torch.device:
+    if isinstance(globs.hidden_states, torch.Tensor):
+        return globs.hidden_states.device
     for field in fields(globs):
         value = getattr(globs, field.name)
         if isinstance(value, torch.Tensor):
@@ -66,16 +60,23 @@ def _get_sm_count(device: torch.device) -> int:
     """H100-specific: returns SM count, capped at 132; errors if < 132."""
     if device.type != "cuda":
         return 1
-    try:
-        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    except Exception:
-        return 1
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     if sm_count < H100_SM_COUNT:
         raise ValueError(
             f"This schedule targets H100 ({H100_SM_COUNT} SMs). "
             f"Device has {sm_count} SMs, which is fewer than required."
         )
     return min(sm_count, H100_SM_COUNT)
+
+
+def pick_num_partials(sm_count: int, kv_len: int | None = None) -> int:
+    """Select SplitKV fan-out for the current KV length, including the current token."""
+    cap = min(
+        MAX_PARTIALS,
+        MAX_REDUCTION_LIST,
+        max(1, sm_count // LlamaConfig.num_key_value_heads),
+    )
+    return cap if kv_len is None or kv_len <= 0 else min(cap, select_num_partials(kv_len))
 
 
 def _serialize_and_pad(instruction: Instruction) -> list[int]:
@@ -88,21 +89,24 @@ def _serialize_and_pad(instruction: Instruction) -> list[int]:
 def tensorize_instructions(
     globs: Globals, instruction_queues: list[list[Instruction]]
 ) -> torch.Tensor:
+    globs.instructions = _tensorize_queues(instruction_queues, _get_device(globs))
+    return globs.instructions
+
+
+def _tensorize_queues(
+    instruction_queues: list[list[Instruction]], device: torch.device
+) -> torch.Tensor:
     num_sms = len(instruction_queues)
     max_queue_len = max((len(queue) for queue in instruction_queues), default=0)
-    for queue in instruction_queues:
-        queue.extend([NoOp()] * (max_queue_len - len(queue)))
-
-    flattened = []
+    noop = _serialize_and_pad(NoOp())
+    flattened: list[list[int]] = []
     for queue in instruction_queues:
         flattened.extend(_serialize_and_pad(instruction) for instruction in queue)
+        flattened.extend(noop for _ in range(max_queue_len - len(queue)))
 
-    device = _get_device(globs)
-    serialized = torch.tensor(flattened, dtype=torch.int32, device=device).view(
+    return torch.tensor(flattened, dtype=torch.int32, device=device).view(
         num_sms, -1, INTS_PER_INSTRUCTION
     )
-    globs.instructions = serialized
-    return serialized
 
 
 def _chunk_list(items: list[int], chunk_size: int) -> list[list[int]]:
@@ -138,10 +142,8 @@ def _round_robin_assign_to_sms(
 
 
 def schedule_qkvproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
-    # GEMV: one instruction per SM, each covers a range of tile_N (output blocks); persistent
-    # kernel style (load activation once per SM). M_idx=0, tile_M_granularity=1; granularity fixed.
     instructions: list[Instruction] = []
-    num_output_blocks = _ceil_div(LlamaConfig.qkv_out_dim, TILE_N_GRANULARITY)  # 192 for 3072/16
+    num_output_blocks = _ceil_div(LlamaConfig.qkv_out_dim, TILE_N_GRANULARITY)
     for n_start, n_end in _split_n_tiles(num_output_blocks, sm_count):
         instructions.append(
             RMS_QKVProj_GEMV_RoPE(
@@ -157,14 +159,14 @@ def schedule_qkvproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
 def schedule_attention_split_kv(
     layer_idx: int, num_partials: int
 ) -> list[Instruction]:
-    """Emit SplitKV instructions: one per (Q head, partial). Instruction layout same as 1B."""
+    """Emit one instruction per KV head and partial."""
     instructions: list[Instruction] = []
-    for attention_head_idx in range(LlamaConfig.num_attention_heads):
+    for kv_head_idx in range(LlamaConfig.num_key_value_heads):
         for partial_idx in range(num_partials):
             instructions.append(
                 DecodeAttentionSplitKV(
                     layer_idx=layer_idx,
-                    attention_head_idx=attention_head_idx,
+                    kv_head_idx=kv_head_idx,
                     num_partials=num_partials,
                     partial_idx=partial_idx,
                 )
@@ -176,17 +178,16 @@ def schedule_attention_reduction(
     layer_idx: int,
     num_partials: int,
 ) -> list[Instruction]:
-    instructions: list[Instruction] = []
-    for head_start_idx in range(0, LlamaConfig.num_attention_heads, ATTN_REDUCTION_SIZE):
-        instructions.append(
-            DecodeAttentionReduction(
-                layer_idx=layer_idx,
-                head_start_idx=head_start_idx,
-                num_partials=num_partials,
-                reduction_list=list(range(num_partials)),
-            )
+    """One reduction consumes the active partials of four query heads."""
+    return [
+        DecodeAttentionReduction(
+            layer_idx=layer_idx,
+            head_start_idx=head_start_idx,
+            num_partials=num_partials,
+            reduction_list=list(range(num_partials)),
         )
-    return instructions
+        for head_start_idx in range(0, LlamaConfig.num_attention_heads, ATTN_REDUCTION_SIZE)
+    ]
 
 
 def schedule_oproj_gemv(layer_idx: int, sm_count: int) -> list[Instruction]:
@@ -222,34 +223,26 @@ def schedule_upgate(layer_idx: int, sm_count: int) -> list[Instruction]:
 
 
 def schedule_downproj(layer_idx: int, sm_count: int) -> list[Instruction]:
-    """
-    Down proj: out[HiddenDim] += W[HiddenDim, IntermDim] @ silu_out[IntermDim].
-    split_k=3: segments [0:3072], [3072:6144], [6144:8192].
-    Every split covers all 192 output tiles, so the downstream completion
-    accounting is 192 * 3 = 576.
-    """
-    instructions: list[Instruction] = []
-    num_split_k = len(DOWNPROJ_SPLIT_K_SIZES)
-    assert num_split_k == NUM_DOWNPROJ_SPLIT_K
-    num_n_tiles = _ceil_div(LlamaConfig.hidden_size, TILE_N_GRANULARITY)  # 192
-
-    sms_per_group = max(1, sm_count // num_split_k)
-
-    for split_k_idx in range(num_split_k):
-        group_start_sm = split_k_idx * sms_per_group
-        group_end_sm = min((split_k_idx + 1) * sms_per_group, sm_count) if split_k_idx < num_split_k - 1 else sm_count
-        group_sm_count = max(1, group_end_sm - group_start_sm)
-
-        for seg_start, seg_end in _split_n_tiles(num_n_tiles, group_sm_count):
-            instructions.append(
-                DownProj_GEMV_Residual(
-                    layer_idx=layer_idx,
-                    tile_M_idx=0,
-                    tile_N_start_idx=seg_start,
-                    tile_N_end_idx=seg_end,
-                    split_K_idx=split_k_idx,
-                )
-            )
+    # Every split uses identical spans. A group shares one private arrival
+    # counter in opcode 6, starting at slot 1 (slot 0 signals committed tiles).
+    # Thirty-two active CTAs per bucket each process six tiles on H100.
+    # Pad the wave so later instructions retain their round-robin assignment.
+    num_tiles = _assert_div(LlamaConfig.hidden_size, TILE_N_GRANULARITY)
+    groups = max(1, min(sm_count // NUM_DOWNPROJ_SPLIT_K, _ceil_div(num_tiles, 6)))
+    spans = _split_n_tiles(num_tiles, groups)
+    instructions: list[Instruction] = [
+        DownProj_GEMV_Residual(
+            layer_idx=layer_idx,
+            tile_M_idx=0,
+            tile_N_start_idx=start,
+            tile_N_end_idx=end,
+            split_K_idx=split_idx,
+            reduction_group_idx=group_idx,
+        )
+        for split_idx in range(NUM_DOWNPROJ_SPLIT_K)
+        for group_idx, (start, end) in enumerate(spans)
+    ]
+    instructions.extend(NoOp() for _ in range(sm_count - len(instructions)))
     return instructions
 
 
@@ -266,21 +259,9 @@ def schedule_lmhead_gemv(sm_count: int) -> list[Instruction]:
     return instructions
 
 
-def build_instruction_list(
-    globs: Globals, num_layers: int | None = None
+def _build_instruction_list(
+    sm_count: int, layers: int, num_partials: int
 ) -> list[Instruction]:
-    """
-    Build a flat list of instructions in dependency order (no round-robin).
-    Used by tests to run_pyvm_sequence(globs, instructions, handler_map).
-    """
-    device = _get_device(globs)
-    sm_count = _get_sm_count(device)
-    layers = num_layers if num_layers is not None else LlamaConfig.num_hidden_layers
-    num_partials = attention_num_partials(
-        sm_count,
-        LlamaConfig.num_attention_heads,
-        reduction_list_capacity=MAX_REDUCTION_LIST,
-    )
     instructions: list[Instruction] = []
     for layer_idx in range(layers):
         instructions.extend(schedule_qkvproj_gemv(layer_idx, sm_count))
@@ -294,28 +275,44 @@ def build_instruction_list(
     return instructions
 
 
-def build_instruction_queues(globs: Globals, num_layers: int | None = None):
-    device = _get_device(globs)
-    sm_count = _get_sm_count(device)
+def build_instruction_list(
+    globs: Globals, num_layers: int | None = None
+) -> list[Instruction]:
+    """Build a flat instruction stream in dependency order for PyVM execution."""
+    sm_count = _get_sm_count(_get_device(globs))
     layers = num_layers if num_layers is not None else LlamaConfig.num_hidden_layers
-    num_partials = attention_num_partials(
-        sm_count,
-        LlamaConfig.num_attention_heads,
-        reduction_list_capacity=MAX_REDUCTION_LIST,
-    )
-    instructions: list[Instruction] = []
-    for layer_idx in range(layers):
-        instructions.extend(schedule_qkvproj_gemv(layer_idx, sm_count))
-        instructions.extend(schedule_attention_split_kv(layer_idx, num_partials))
-        instructions.extend(schedule_attention_reduction(layer_idx, num_partials))
-        instructions.extend(schedule_oproj_gemv(layer_idx, sm_count))
-        instructions.extend(schedule_upgate(layer_idx, sm_count))
-        instructions.extend(schedule_downproj(layer_idx, sm_count))
-    if layers == LlamaConfig.num_hidden_layers:
-        instructions.extend(schedule_lmhead_gemv(sm_count))
+    return _build_instruction_list(sm_count, layers, pick_num_partials(sm_count))
+
+
+def build_instruction_queues(
+    globs: Globals, num_layers: int | None = None
+) -> list[list[Instruction]]:
+    """Construct editable per-SM instruction queues."""
+    sm_count = _get_sm_count(_get_device(globs))
+    layers = LlamaConfig.num_hidden_layers if num_layers is None else num_layers
+    instructions = _build_instruction_list(sm_count, layers, pick_num_partials(sm_count))
     return _round_robin_assign_to_sms(instructions, sm_count)
 
 
+@lru_cache(maxsize=None)
+def _static_instructions(device: torch.device, sm_count: int) -> torch.Tensor:
+    instructions = _build_instruction_list(
+        sm_count, LlamaConfig.num_hidden_layers, pick_num_partials(sm_count)
+    )
+    queues = _round_robin_assign_to_sms(instructions, sm_count)
+    return _tensorize_queues(queues, device)
+
+
+def static_instructions(device: torch.device) -> torch.Tensor:
+    """Return the shared static program for a device, ready on every stream."""
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _static_instructions(device, _get_sm_count(device))
+
+
 def build(globs: Globals, num_layers: int | None = None) -> torch.Tensor:
-    queues = build_instruction_queues(globs, num_layers=num_layers)
-    return tensorize_instructions(globs, queues)
+    """Bind the read-only process-wide table. Explicit slices own their tensors."""
+    if num_layers is not None and num_layers != LlamaConfig.num_hidden_layers:
+        return tensorize_instructions(globs, build_instruction_queues(globs, num_layers))
+    globs.instructions = static_instructions(_get_device(globs))
+    return globs.instructions

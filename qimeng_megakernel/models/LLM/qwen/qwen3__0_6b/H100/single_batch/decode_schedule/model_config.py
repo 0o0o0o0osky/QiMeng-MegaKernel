@@ -5,6 +5,21 @@
 
 QWEN3_H100_ATTENTION_INTERMEDIATE_COLS = 144
 
+# SplitKV dispatch policy shared by the H100 PyVM and native kernel build.
+SHORT_KV = 144
+MEDIUM_KV = 256
+MEDIUM_PARTIALS = 8
+MAX_PARTIALS = 16
+
+
+def select_num_partials(kv_len: int) -> int:
+    """Select the number of partials from the inclusive KV length."""
+    if kv_len <= SHORT_KV:
+        return 1
+    if kv_len <= MEDIUM_KV:
+        return MEDIUM_PARTIALS
+    return MAX_PARTIALS
+
 
 class Qwen3Config:
     num_hidden_layers = 28
@@ -71,3 +86,10 @@ class Qwen3Config:
             "attn_kv_block_size": cls.attn_kv_block_size,
             "attn_reduction_size": cls.attn_reduction_size,
         }
+
+
+if __name__ == "__main__":
+    print(
+        f"-DQWEN_SHORT_KV={SHORT_KV} -DQWEN_MEDIUM_KV={MEDIUM_KV} "
+        f"-DQWEN_MEDIUM_PARTIALS={MEDIUM_PARTIALS} -DQWEN_MAX_PARTIALS={MAX_PARTIALS}"
+    )

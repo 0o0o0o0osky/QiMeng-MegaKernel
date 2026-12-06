@@ -1,4 +1,4 @@
-# H100 (Hopper) decode preprocess — ThunderKittens (TK) kernel path.
+# H100 (Hopper) decode preprocess — native Hopper persistent megakernel path.
 from __future__ import annotations
 from typing import Any
 import torch

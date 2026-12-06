@@ -1,192 +1,91 @@
 #pragma once
-#include "instruction_list.cuh"
-#include "utils.cuh"
+
+#include "include/barrier.cuh"
+#include "include/gemv/bulk_gemv.cuh"
 
 // ============================================================================
-// opcode 4 — OProj_GEMV_Residual
-//
-// 128 instructions per layer (2048 / 16 = 128 output blocks).
-//
-// Static instruction layout (8 words)
-//   [0] opcode = 4
-//   [1] layer_idx            0..23
-//   [2] tile_M_idx           == 0
-//   [3] tile_N_start_idx     0..127
-//   [4] tile_N_end_idx       exclusive
-//   [5] reduction_block_idx  == 0
-//   [6] tile_M_granularity   == 1
-//   [7] tile_N_granularity   == 16
-//
-// reads   attn_out, o_proj_weights[L]
-// writes  hidden_states[tile] += (residual add, bf16)
-//
-// barrier WAIT   Bar[L, BARRIER_ROW(OPCODE_DECODE_ATTENTION_REDUCTION), 0] >= 16
-//                (16 == num_attention_heads; op3 signals +4 four times)
-// barrier SIGNAL Bar[L, BARRIER_ROW(OPCODE_OPROJ_GEMV_RESIDUAL), 0] += 1
-//                per tile block
-//
-// pipeline
-//   matvec_pipeline<Config, Globals, parsed_instruction, pipeline_specifics>
-//   (no RMSNorm here; activations are attn_out.  K = hidden_dim = 2048.)
+// Opcode 4 — OProj_GEMV_Residual
+//   ins = [4, layer, tile_M(0), start_blk, end_blk, reduction_blk(0),
+//          tile_M_gran(1), tile_N_gran(16)]
 // ============================================================================
 
-using namespace kittens;
-using namespace megakernel;
+namespace qwen_moe {
 
-template <typename Config, typename Globals> struct oproj_gemv_residual {
-    static constexpr int opcode = OPCODE_OPROJ_GEMV_RESIDUAL;
-    static constexpr int prev_opcode = OPCODE_DECODE_ATTENTION_REDUCTION;
-    // One arrival per attention head.
-    static constexpr int EXPECTED_ARRIVAL_COUNT = 16;
+template <class Config, class Step>
+struct OProjResidualOp {
+    static constexpr int opcode = OProj;
+    static constexpr bool publishes_barrier = false;
 
-    static constexpr int BLK = Globals::matvec_block_size; // 16
+    static constexpr int kStageBytes = kTile * kHidden * int(sizeof(bf16));  // 64 KiB
 
-    static_assert(EXPECTED_ARRIVAL_COUNT == Globals::num_attention_heads,
-                  "attention reduction must signal once per head");
-
-    struct parsed_instruction {
-        int layer_idx, start_block_idx, end_block_idx, reduction_block_idx,
-            start_reduction_col, iters;
-        __device__ inline parsed_instruction(
-            typename Config::instruction_t &instruction) {
-            layer_idx = instruction[1];
-            // instruction[2] == tile_M_idx, always 0
-            start_block_idx = instruction[3];
-            end_block_idx = instruction[4];
-            reduction_block_idx = instruction[5]; // always 0 for this model
-            start_reduction_col = reduction_block_idx * Globals::hidden_dim;
-            iters = end_block_idx - start_block_idx;
-        }
-        __device__ inline parsed_instruction(megakernel::state<Config> &s)
-            : parsed_instruction(s.instruction()) {}
+    struct alignas(128) scratchpad {
+        alignas(128) unsigned char stages[2 * kStageBytes];
+        alignas(128) bf16 x_smem[kHidden];
+        gemv::BulkTiles<kStageBytes> buf;
     };
 
-    struct pipeline_specifics {
-        static __device__ inline void
-        load_iter(megakernel::state<Config> &s, const Globals &g,
-                  parsed_instruction &inst, int iter, int col_idx,
-                  kittens::st_bf<16, 512> &weight_chunk,
-                  kittens::semaphore &sem) {
-            kittens::tma::load_async<kittens::dim::ROW,
-                                     kittens::cache_policy::EVICT_FIRST>(
-                weight_chunk, g.o_proj_weights,
-                kittens::coord<>{inst.layer_idx,
-                                 (inst.start_block_idx + iter) * BLK,
-                                 inst.start_reduction_col + 512 * col_idx},
-                sem);
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
+
+        // Slot 1: Parse + bounds validation
+        const int layer = ins[1];
+        const int start_blk = ins[3];
+        const int end_blk = ins[4];
+        if (unsigned(layer) >= unsigned(kLayers) || ins[2] != 0 ||
+            start_blk < 0 || end_blk < start_blk || end_blk > kHiddenBlocks ||
+            ins[5] != 0) {
+            asm volatile("trap;");
         }
 
-        static __device__ inline void store(megakernel::state<Config> &s,
-                                            const Globals &g,
-                                            parsed_instruction &inst,
-                                            int output_idx, int output_stage) {
-            const int block_idx = inst.start_block_idx + output_idx;
-            uint8_t *output_scratch_start =
-                pipeline::get_output_start(s, output_stage);
-            kittens::sv_bf<BLK> &output_smem_bf =
-                *reinterpret_cast<kittens::sv_bf<BLK> *>(output_scratch_start);
+        const int num_tiles = end_blk - start_blk;
+        const bf16 *weights = g.o_proj_weights.ptr(0, layer, start_blk * kTile, 0);
 
-            kittens::rv_fl<BLK> output_rv;
-            matvec_reduce<Config, kittens::sv_fl<BLK>, kittens::rv_fl<BLK>,
-                          pipeline::SCRATCH_BYTES_PER_WARP,
-                          pipeline::ACTIVE_CONSUMER_WARPS>(
-                output_scratch_start, output_rv);
-            kittens::warp::sync();
-            kittens::warp::store(output_smem_bf, output_rv);
-            kittens::warp::sync();
-            if (kittens::laneid() == 0) {
-                // Residual add.  Every hidden tile is written by exactly one
-                // instruction, so this TMA reduction has no contention and the
-                // result is bit-reproducible.
-                kittens::tma::store_add_async<kittens::cache_policy::EVICT_LAST>(
-                    g.hidden_states, output_smem_bf, {block_idx});
-                kittens::tma::store_async_read_wait();
+        // Slot 2: Dual-stage pre-wait weight prefetch + Cross-SM wait on all 16 attn heads
+        sp.buf.init_no_sync();
+        if (num_tiles > 0) {
+            sp.buf.load(sp.stages, 0, weights, kTile * kHidden);
+        }
+        if (num_tiles > 1) {
+            sp.buf.load(sp.stages, 1, weights + size_t(kTile * kHidden), kTile * kHidden);
+        }
+        megakernel::await_count(counter(g, layer, Reduction, 0), kQueryHeads);
+
+        // Slot 3: Stage attn_out activation vector into SMEM
+        gemv::load_x_to_smem<kHidden, kThreads>(sp.x_smem, g.attn_out.raw_ptr);
+
+        // Slot 4 & 5: Double-buffered bulk GEMV + BF16 residual add
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+
+        for (int tile = 0; tile < num_tiles; ++tile) {
+            const int stage = tile & 1;
+            const int phase = (tile >> 1) & 1;
+
+            sp.buf.wait(stage, phase);
+            const bf16 *tile_w = gemv::BulkTiles<kStageBytes>::stage_ptr(sp.stages, stage);
+            const float val = gemv::dot_smem<kHidden>(tile_w + size_t(warp) * kHidden, sp.x_smem);
+            if (lane == 0) {
+                const int row = (start_blk + tile) * kTile + warp;
+                g.hidden_states.raw_ptr[row] =
+                    __hadd(g.hidden_states.raw_ptr[row], __float2bfloat16_rn(val));
             }
-            kittens::warp::sync();
-        }
-    };
-
-    using pipeline = matvec_pipeline<Config, Globals, parsed_instruction,
-                                     pipeline_specifics>;
-
-    struct controller {
-        static __device__ int
-        release_lid(const Globals &g,
-                    typename Config::instruction_t &instruction, int &query) {
-            return pipeline::release_lid(g, instruction, query);
-        }
-        static __device__ int init_semaphores(const Globals &g,
-                                              megakernel::state<Config> &s) {
-            return pipeline::init_semaphores(s);
-        }
-    };
-    struct loader {
-        static __device__ void run(const Globals &g,
-                                   megakernel::state<Config> &s) {
-            pipeline::loader_loop(s, g);
-        }
-    };
-    struct launcher {
-        static __device__ void run(const Globals &g,
-                                   megakernel::state<Config> &s) {
-            if (kittens::laneid() == 0) {
-#ifdef KITTENS_BLACKWELL
-                s.wait_tensor_ready();
-                arrive(s.tensor_finished, Config::NUM_CONSUMER_WARPS);
-#endif
+            if (tile + 2 < num_tiles) {
+                __syncthreads();
+                sp.buf.load(sp.stages, stage,
+                            weights + size_t(tile + 2) * kTile * kHidden,
+                            kTile * kHidden);
             }
         }
-    };
-    struct consumer {
-        static __device__ void run(const Globals &g,
-                                   megakernel::state<Config> &s) {
-            using sv_t = kittens::sv_bf<pipeline::REDUCTION_DIM_PER_WARP>;
-            using rv_t = kittens::rv_fl<pipeline::REDUCTION_DIM_PER_WARP>;
-            parsed_instruction inst{s};
 
-            const int activation_page = pipeline::get_activation_page(s);
-            if (kittens::laneid() == 0 && kittens::warpid() == 0) {
-                s.wait_page_ready(activation_page);
-                megakernel::mk_barrier_wait(
-                    (volatile int32_t *)&g.Bar[{inst.layer_idx,
-                                                BARRIER_ROW(prev_opcode), 0}],
-                    EXPECTED_ARRIVAL_COUNT);
-            }
-            kittens::group<Config::NUM_CONSUMER_WARPS>::sync(4);
-
-            sv_t &activations_smem =
-                reinterpret_cast<sv_t *>(
-                    &pipeline::get_activations(s))[kittens::warpid()];
-            kittens::warp::load(
-                activations_smem, g.attn_out,
-                kittens::coord<>{inst.start_reduction_col +
-                                 kittens::warpid() *
-                                     pipeline::REDUCTION_DIM_PER_WARP});
-            kittens::warp::sync();
-            rv_t activations_vec;
-            kittens::warp::load(activations_vec, activations_smem);
-            // finish_page strictly after warp::sync(): the releasing lane must
-            // not outrun its own warp's smem reads.
-            kittens::warp::sync();
-            s.warp_finish_page(activation_page, 1);
-
-            pipeline::consumer_loop(s, g, activations_vec);
+        // Slot 6: Publish completed hidden tiles + mandatory mbarrier.inval
+        __syncthreads();
+        if (threadIdx.x == 0 && num_tiles > 0) {
+            megakernel::publish_count_lane(counter(g, layer, OProj, 0), num_tiles);
         }
-    };
-    struct storer {
-        static __device__ void run(const Globals &g,
-                                   megakernel::state<Config> &s) {
-            pipeline::storer_loop(s, g);
-            kittens::warp::sync();
-            if (kittens::laneid() == 0) {
-                parsed_instruction inst{s};
-                kittens::tma::store_async_wait();
-                // Device-scope release fence before signalling the cross-CTA
-                // barrier: hidden_states must be visible to the router CTAs.
-                __threadfence();
-                atomicAdd(&g.Bar[{inst.layer_idx, BARRIER_ROW(opcode), 0}],
-                          inst.iters);
-            }
-        }
-    };
+        sp.buf.inval_after_sync();
+        return 0;
+    }
 };
+
+}  // namespace qwen_moe

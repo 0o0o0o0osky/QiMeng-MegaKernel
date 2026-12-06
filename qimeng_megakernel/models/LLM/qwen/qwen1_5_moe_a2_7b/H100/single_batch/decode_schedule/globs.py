@@ -5,10 +5,12 @@ axes for the routed-expert GEMV. ``preprocess_decode`` owns decode allocations, 
 scheduler owns ``instructions``, and the sequence buffers belong to prefill.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
+
+from .model_config import QwenMoeConfig
 
 
 @dataclass
@@ -17,6 +19,14 @@ class Globals:
     instructions: Optional[torch.Tensor] = None
     barriers: Optional[torch.Tensor] = None
     position_id: Optional[int] = None
+    decode_state: Optional[torch.Tensor] = None  # int32 [position, barrier bank, auto-advance]
+    _mk_instruction_copy: Optional[torch.Tensor] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # Aliases retain the original storage metadata to detect resize_ and set_.
+    _mk_aliases: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     # weights (ordered by a layer's compute flow)
     attn_norm_weights: Optional[torch.Tensor] = None
@@ -37,7 +47,7 @@ class Globals:
     # MoE: routed experts
     expert_gate_up_proj_weights: Optional[torch.Tensor] = None  # (L, E, 2*moe_intermediate, hidden)
     expert_down_proj_weights: Optional[torch.Tensor] = None     # (L, E, hidden, moe_intermediate)
-    # MoE: routed experts, zero-copy 3D views for ThunderKittens gl<> (max 4D)
+    # MoE: routed experts, zero-copy 3D flattened views (L*E, rows, cols) for TensorView
     expert_gate_up_proj_weights_flat: Optional[torch.Tensor] = None  # (L*E, 2*moe_intermediate, hidden)
     expert_down_proj_weights_flat: Optional[torch.Tensor] = None     # (L*E, hidden, moe_intermediate)
     lm_head_norm_weights: Optional[torch.Tensor] = None
@@ -55,10 +65,12 @@ class Globals:
     normed_hidden_states: Optional[torch.Tensor] = None  # (hidden_size,) bf16
     # MoE: shared expert intermediate (gate*up after SiLU) and output
     shared_expert_silu_out: Optional[torch.Tensor] = None  # (shared_expert_intermediate_size,)
-    shared_out: Optional[torch.Tensor] = None
-    # MoE: routed experts weighted sum (accumulator)
-    routed_out: Optional[torch.Tensor] = None
-    routed_out_f32: Optional[torch.Tensor] = None       # float32 accumulator for atomic-add
+    shared_out: Optional[torch.Tensor] = None  # BF16 fused-reference output
+    routed_out: Optional[torch.Tensor] = None  # BF16 fused-reference output
+    routed_out_f32: Optional[torch.Tensor] = None  # standalone fused-op accumulator
+    # PyVM and MK overwrite every FP32 row before the combine instruction reads it.
+    shared_out_partials: Optional[torch.Tensor] = None  # (split-K segment, hidden)
+    routed_out_partials: Optional[torch.Tensor] = None  # (top-k slot, hidden)
     routed_silu_buffer: Optional[torch.Tensor] = None   # (num_experts_per_tok, moe_intermediate)
     # MoE: router output
     expert_indices: Optional[torch.Tensor] = None   # (num_experts_per_tok,) int64
@@ -72,7 +84,25 @@ class Globals:
     prefill_q_seq: Optional[torch.Tensor] = None
     attn_out_seq: Optional[torch.Tensor] = None
 
-#: Fields allocated by ``preprocess_decode`` for the decode route.
+    def __post_init__(self) -> None:
+        # Both official and fused prefill construct Globals with decode activations.
+        if self.hidden_states is None:
+            return
+        device = self.hidden_states.device
+        width = self.hidden_states.shape[-1]
+        if self.shared_out_partials is None:
+            self.shared_out_partials = torch.empty(
+                (QwenMoeConfig.num_downproj_split_k_shared, width),
+                dtype=torch.float32, device=device,
+            )
+        if self.routed_out_partials is None:
+            self.routed_out_partials = torch.empty(
+                (QwenMoeConfig.num_experts_per_tok, width),
+                dtype=torch.float32, device=device,
+            )
+
+
+#: Fields allocated for decode by preprocessing and Globals construction.
 DECODE_ALLOCATED_FIELDS = (
     "barriers",
     "position_id",
@@ -107,6 +137,8 @@ DECODE_ALLOCATED_FIELDS = (
     "shared_out",
     "routed_out",
     "routed_out_f32",
+    "shared_out_partials",
+    "routed_out_partials",
     "routed_silu_buffer",
     "expert_indices",
     "expert_weights",
@@ -116,7 +148,10 @@ DECODE_ALLOCATED_FIELDS = (
 
 #: Fields owned by schedule construction or prefill.
 NOT_PREPROCESS_OWNED_FIELDS = {
-    "instructions": "scheduler (tensorize_instructions)",
+    "instructions": "scheduler (static_instructions / tensorize_instructions)",
+    "decode_state": "native launcher (prepare_decode)",
+    "_mk_instruction_copy": "native launcher (contiguous staging)",
+    "_mk_aliases": "native launcher (tensor layout views)",
     "hidden_states_seq": "prefill-only",
     "prefill_q_seq": "prefill-only",
     "attn_out_seq": "prefill-only",

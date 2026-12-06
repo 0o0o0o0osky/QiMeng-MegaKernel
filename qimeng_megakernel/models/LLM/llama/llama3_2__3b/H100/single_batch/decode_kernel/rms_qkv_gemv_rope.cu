@@ -1,219 +1,148 @@
+#pragma once
+
+#include "include/gemv/bulk_gemv.cuh"
 #include "instruction_list.cuh"
-#include "utils.cuh"
 
-using namespace kittens;
-using namespace megakernel;
+// ============================================================================
+// rms_qkv_gemv_rope.cu: Hopper RMSNorm + QKV bulk GEMV + interleaved
+// RoPE + KV cache append for Llama-3.2-3B.
+// ============================================================================
 
-using globals = llama_3b_globals;
+namespace llama3b {
 
-template <typename Config, typename Globals> struct rms_qkv_rope_append {
-    static constexpr int opcode = OPCODE_RMS_QKV_GEMV_ROPE;
+template <class Config, class Step>
+struct RmsQkvRopeOp {
+    static constexpr int opcode = Qkv;
+    static constexpr bool publishes_barrier = false;
 
-    // 3B: Q = 24*128 = 3072, K = 8*128 = 1024, V = 1024 -> K starts at 3072/16, V at 4096/16
-    static constexpr int K_BLK_START = 3072 / Globals::matvec_block_size;
-    static constexpr int V_BLK_START = 4096 / Globals::matvec_block_size;
-    static constexpr int EXPECTED_ARRIVAL_COUNT =
-        LLAMA_3B_DOWNPROJ_BARRIER_COUNT;
+    static constexpr int kStageBytes = kTile * kHidden * sizeof(bf16);  // 96 KiB
+    static constexpr int kKBlkStart = kQueryDim / kTile;                // 192
+    static constexpr int kVBlkStart = (kQueryDim + kKVHeads * kHeadDim) / kTile;  // 256
 
-    using rope_t = kittens::sv_fl<Globals::head_dim>;
-
-    __device__ static inline uint8_t *get_rope_cos_ptr(megakernel::state<Config> &s) {
-        return (uint8_t *)s.scratch() + Config::SCRATCH_BYTES - 1024;
-    }
-    __device__ static inline uint8_t *get_rope_sin_ptr(megakernel::state<Config> &s) {
-        return (uint8_t *)s.scratch() + Config::SCRATCH_BYTES - 512;
-    }
-    __device__ static inline rope_t &get_rope_cos(megakernel::state<Config> &s) {
-        return *reinterpret_cast<rope_t *>(get_rope_cos_ptr(s));
-    }
-    __device__ static inline rope_t &get_rope_sin(megakernel::state<Config> &s) {
-        return *reinterpret_cast<rope_t *>(get_rope_sin_ptr(s));
-    }
-
-    // Python serializes RMS_QKVProj_GEMV_RoPE as:
-    // [opcode, layer_idx, tile_M_idx, tile_N_start_idx, tile_N_end_idx, ...]
-    // Indices:  0        1           2            3                4
-    struct parsed_instruction {
-        int layer_idx, start_block_idx, end_block_idx, iters;
-        __device__ inline parsed_instruction(
-            typename Config::instruction_t &instruction) {
-            layer_idx = instruction[1];
-            (void)instruction[2];  // tile_M_idx, not used
-            start_block_idx = instruction[3];  // tile_N_start_idx
-            end_block_idx = instruction[4];    // tile_N_end_idx
-            iters = end_block_idx - start_block_idx;
-        }
-        __device__ inline parsed_instruction(megakernel::state<Config> &s)
-            : parsed_instruction(s.instruction()) {}
+    struct alignas(128) scratchpad {
+        alignas(128) unsigned char stages[2 * kStageBytes];
+        alignas(16) bf16 act_bf16[kHidden];
+        alignas(16) float rope_cos[kHeadDim];
+        alignas(16) float rope_sin[kHeadDim];
+        alignas(16) float rms_partials[Config::NUM_WARPS];
+        alignas(16) float row_vals[2][kTile];
+        qimeng_megakernel::hopper::gemv::UnhintedBulkTiles<kStageBytes> buf;
     };
 
-    struct pipeline_specifics {
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+using qimeng_megakernel::hopper::gemv::UnhintedBulkTiles;
+        using qimeng_megakernel::hopper::gemv::dot_bf16_smem;
+        using qimeng_megakernel::hopper::gemv::load_vec_bf16_smem;
+        using qimeng_megakernel::hopper::gemv::rmsnorm_inplace_smem;
 
-        static __device__ inline void gmem_wait(const Globals &g,
-                                                megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            if (inst.layer_idx > 0) {
-                megakernel::mk_barrier_wait(
-                    (volatile int32_t*)&g.Bar[{inst.layer_idx - 1,
-                                              BARRIER_ROW(OPCODE_DOWN_PROJ_RESIDUAL), 0}],
-                    EXPECTED_ARRIVAL_COUNT);
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
+
+        // Slot 1: Parse & bounds validation.
+        // [opcode, layer_idx, tile_M_idx, tile_N_start_idx, tile_N_end_idx, ...]
+        const int layer = ins[1];
+        const int begin = ins[3];
+        const int end = ins[4];
+        if (unsigned(layer) >= unsigned(kLayers) || ins[2] != 0 ||
+            begin < 0 || end < begin || end > kQkvDim / kTile) {
+            asm volatile("trap;");
+        }
+        const int num_tiles = end - begin;
+        const bf16 *weights = g.qkv_weights.raw_ptr +
+                              (size_t(layer) * kQkvDim + size_t(begin) * kTile) * kHidden;
+
+        // Slot 2: Pre-wait weight / norm / RoPE preload + upstream barrier wait.
+        sp.buf.init();
+        if (num_tiles > 0) {
+            sp.buf.load(sp.stages, 0, weights, kTile * kHidden);
+        }
+        load_vec_bf16_smem<kHidden, Config::NUM_THREADS>(
+            sp.act_bf16, g.attn_norm_weights.raw_ptr + size_t(layer) * kHidden);
+        if (threadIdx.x < kHeadDim) {
+            sp.rope_cos[threadIdx.x] =
+                g.rope_cos.raw_ptr[size_t(g.pos_id) * kHeadDim + threadIdx.x];
+        } else if (threadIdx.x < 2 * kHeadDim) {
+            const int d = threadIdx.x - kHeadDim;
+            sp.rope_sin[d] = g.rope_sin.raw_ptr[size_t(g.pos_id) * kHeadDim + d];
+        }
+
+        if (layer > 0) {
+            megakernel::await_count(
+                g.counter(layer - 1, BARRIER_ROW(DownProj), 0), kDownProjBarrierCount);
+        } else if constexpr (Step::fused_greedy) {
+            megakernel::await_count(g.counter(0, BARRIER_ROW(LmHead), BAR_EMBED), 1);
+        } else {
+            __syncthreads();
+        }
+
+        // Slot 3: Pre-Fusion (cooperative in-place RMSNorm in SMEM).
+        rmsnorm_inplace_smem<kHidden, Config::NUM_THREADS>(
+            sp.act_bf16, g.hidden_states.raw_ptr, sp.rms_partials, g.rms_norm_eps);
+
+        // Slot 4 & 5: Double-buffered cp.async.bulk GEMV + interleaved RoPE + store.
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+
+        for (int tile = 0; tile < num_tiles; ++tile) {
+            const int stage = tile & 1;
+            const int phase = (tile >> 1) & 1;
+
+            if (tile + 1 < num_tiles) {
+                sp.buf.load(sp.stages, (tile + 1) & 1,
+                            weights + size_t(tile + 1) * kTile * kHidden,
+                            kTile * kHidden);
             }
-        }
 
-        static __device__ inline void
-        load_iter(megakernel::state<Config> &s, const globals &g, parsed_instruction &inst,
-                  int iter, int col_idx, kittens::st_bf<16, 512> &weight_chunk,
-                  kittens::semaphore &sem) {
-            auto block_idx = inst.start_block_idx + iter;
-            kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                weight_chunk, g.qkv_weights,
-                {inst.layer_idx, block_idx, col_idx}, sem);
-        }
+            sp.buf.wait(stage, phase);
+            const bf16 *tile_w = UnhintedBulkTiles<kStageBytes>::stage_ptr(sp.stages, stage);
+            const float value = dot_bf16_smem<kHidden>(
+                sp.act_bf16, tile_w + size_t(warp) * kHidden);
+            if (lane == 0) {
+                sp.row_vals[stage][warp] = value;
+            }
+            // Dual-purpose sync: publishes row_vals[stage] for interleaved RoPE AND
+            // ensures all warps finished reading `tile_w` before stage reuse at tile+2.
+            __syncthreads();
 
-        static __device__ inline void store(megakernel::state<Config> &s, const Globals &g,
-                                            parsed_instruction &inst,
-                                            int output_idx, int output_stage) {
-            int block_idx = inst.start_block_idx + output_idx;
-
-            uint8_t *output_scratch_start =
-                pipeline::get_output_start(s, output_stage);
-
-            kittens::sv_bf<16> &qkv_proj_smem_bf =
-                *reinterpret_cast<kittens::sv_bf<16> *>(output_scratch_start);
-
-            kittens::rv_fl<16> qkv_proj, rope_cos, rope_sin;
-
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(
-                output_scratch_start, qkv_proj);
-
-            megakernel::mk_semaphore_wait(rope_arrived(s), 0);
-
-            auto head_chunk = block_idx % 8;  // 3B has 8 kv heads
-
-            kittens::sv_fl<16> &rope_cos_sv = *reinterpret_cast<kittens::sv_fl<16> *>(
-                get_rope_cos_ptr(s) + head_chunk * 64);
-            kittens::sv_fl<16> &rope_sin_sv = *reinterpret_cast<kittens::sv_fl<16> *>(
-                get_rope_sin_ptr(s) + head_chunk * 64);
-
-            kittens::warp::load(rope_cos, rope_cos_sv);
-            kittens::warp::load(rope_sin, rope_sin_sv);
-
-            if (block_idx < V_BLK_START) {  // only Q & K need RoPE
-
-                int mod = (kittens::laneid() & 0b1) ? -1 : 1;
-                kittens::warp::sync();
-                float pair_val =
-                    __shfl_sync(MASK_ALL, qkv_proj[0][0], kittens::laneid() + mod);
-
-                if (kittens::laneid() < 16) {
-                    qkv_proj[0][0] =
-                        float(qkv_proj[0][0]) * rope_cos[0][0] +
-                        float(-1 * mod) * float(pair_val) * rope_sin[0][0];
+            if (threadIdx.x < kTile) {
+                const int r = threadIdx.x;
+                const int block = begin + tile;
+                float out_val = sp.row_vals[stage][r];
+                if (block < kVBlkStart) {
+                    const int head_dim_idx = (block % kTilesPerHead) * kTile + r;
+                    const float c = sp.rope_cos[head_dim_idx];
+                    const float s = sp.rope_sin[head_dim_idx];
+                    const float pair_val = sp.row_vals[stage][r ^ 1];
+                    const float sign = (r & 1) ? 1.0f : -1.0f;
+                    out_val = fmaf(out_val, c, sign * pair_val * s);
+                }
+                const bf16 out_bf = __float2bfloat16_rn(out_val);
+                if (block < kKBlkStart) {
+                    g.q_post_rope.raw_ptr[block * kTile + r] = out_bf;
+                } else if (block < kVBlkStart) {
+                    const int base = (block - kKBlkStart) * kTile + r;
+                    *g.k_cache.ptr(layer, g.pos_id, base / kHeadDim, base % kHeadDim) = out_bf;
+                } else {
+                    const int base = (block - kVBlkStart) * kTile + r;
+                    *g.v_cache.ptr(layer, g.pos_id, base / kHeadDim, base % kHeadDim) = out_bf;
                 }
             }
-
-            kittens::warp::sync();
-            kittens::warp::store(qkv_proj_smem_bf, qkv_proj);
-            kittens::warp::sync();
-
-            if (kittens::laneid() == 0) {
-
-                if (block_idx < K_BLK_START) {  // Q
-                    kittens::tma::store_async<cache_policy::EVICT_LAST>(
-                        g.q_post_rope, qkv_proj_smem_bf, {0, 0, 0, block_idx});
-                } else if (block_idx < V_BLK_START) {  // K
-                    int base_index =
-                        (block_idx - K_BLK_START) * Globals::matvec_block_size;
-                    int head_idx = base_index / Globals::head_dim;
-                    int dim_idx = (base_index % Globals::head_dim) /
-                                  Globals::matvec_block_size;
-                    kittens::tma::store_async<cache_policy::EVICT_LAST>(
-                        g.k_cache, qkv_proj_smem_bf,
-                        {inst.layer_idx, static_cast<int>(g.pos_id), head_idx,
-                         dim_idx});
-                } else {  // V
-                    int base_index =
-                        (block_idx - V_BLK_START) * Globals::matvec_block_size;
-                    int head_idx = base_index / Globals::head_dim;
-                    int dim_idx = (base_index % Globals::head_dim) /
-                                  Globals::matvec_block_size;
-                    kittens::tma::store_async<cache_policy::EVICT_LAST>(
-                        g.v_cache, qkv_proj_smem_bf,
-                        {inst.layer_idx, static_cast<int>(g.pos_id), head_idx,
-                         dim_idx});
-                }
-
-                kittens::tma::store_async_wait();
-                asm volatile("fence.proxy.async.global;" ::: "memory");
-
-                atomicAdd(&g.Bar[{inst.layer_idx, BARRIER_ROW(opcode),
-                                  block_idx / 8}],
-                          1);
-            }
-
-            kittens::warp::sync();
         }
-    };
 
-    using pipeline =
-        rms_matvec_pipeline<Config, Globals, parsed_instruction,
-                            pipeline_specifics, &Globals::hidden_states,
-                            &Globals::attn_norm_weights>;
-
-    __device__ static inline kittens::semaphore &rope_arrived(megakernel::state<Config> &s) {
-        return s.semaphores()[pipeline::SEM_COUNT];
+        // Slot 6: Publish per-head completion counts & invalidate mbarriers.
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (int blk = begin; blk < end;) {
+                const int head = blk / kTilesPerHead;
+                const int stop = min(end, (head + 1) * kTilesPerHead);
+                megakernel::publish_count_lane(
+                    g.counter(layer, BARRIER_ROW(opcode), head), stop - blk);
+                blk = stop;
+            }
+        }
+        sp.buf.inval();
+        return 0;
     }
-
-    struct controller {
-        static __device__ int
-        release_lid(const Globals &g,
-                    typename Config::instruction_t &instruction, int &query) {
-            return pipeline::release_lid(g, instruction, query);
-        }
-        static __device__ int init_semaphores(const Globals &g,
-                                              megakernel::state<Config> &s) {
-            pipeline::init_semaphores(s);
-            init_semaphore(rope_arrived(s), 1);
-            return pipeline::SEM_COUNT + 1;
-        }
-    };
-    struct loader {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            if (kittens::laneid() == 0) {
-                auto &rope_cos = get_rope_cos(s);
-                auto &rope_sin = get_rope_sin(s);
-
-                auto &sem = rope_arrived(s);
-                kittens::tma::expect(sem, rope_cos, rope_sin);
-
-                kittens::tma::load_async<cache_policy::EVICT_LAST>(
-                    rope_cos, g.rope_cos, {0, 0, static_cast<int>(g.pos_id), 0},
-                    sem);
-                kittens::tma::load_async<cache_policy::EVICT_LAST>(
-                    rope_sin, g.rope_sin, {0, 0, static_cast<int>(g.pos_id), 0},
-                    sem);
-            }
-
-            parsed_instruction inst{s};
-            pipeline::loader_loop(s, g, inst.layer_idx);
-        }
-    };
-    struct launcher {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-
-            parsed_instruction inst{s};
-            pipeline::launcher_loop(s, g);
-        }
-    };
-    struct consumer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::consumer_loop(s, g);
-        }
-    };
-    struct storer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::storer_loop(s, g);
-        }
-    };
 };
+
+}  // namespace llama3b

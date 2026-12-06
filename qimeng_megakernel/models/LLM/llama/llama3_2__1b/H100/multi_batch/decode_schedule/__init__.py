@@ -7,6 +7,10 @@ import importlib
 from .globs import BATCH_CAPACITY, MAX_BATCH_SIZE, Globals
 from .model_config import LlamaConfig, ModelConfig
 
+# The shared decode loop delegates instruction caching and barrier lifecycle to
+# this route. The prebuilt VM fetches its static GPU instruction table.
+STATIC_MEGAKERNEL = True
+
 __all__ = [
     "MAX_BATCH_SIZE",
     "BATCH_CAPACITY",
@@ -18,6 +22,7 @@ __all__ = [
     "instructions",
     "layer_scheduler",
     "mk_kernel",
+    "call_mk_greedy",
     "python_vm",
     "scheduler",
 ]
@@ -36,6 +41,8 @@ def __getattr__(name: str):
         return importlib.import_module(".instructions.scheduler", __name__)
     if name == "python_vm":
         return importlib.import_module(".instructions.python_vm", __name__)
+    if name == "call_mk_greedy":
+        return importlib.import_module(".mk_kernel", __name__).call_mk_greedy
     if name == "mk_kernel":
         return importlib.import_module(".mk_kernel", __name__)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

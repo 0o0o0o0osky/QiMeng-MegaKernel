@@ -34,6 +34,7 @@ from ..model_config import (
     BARRIER_SLOT_V_BASE,
     QwenMoeConfig,
     barrier_expected_table,
+    select_num_partials,
 )
 from .instruction_defs import (
     TILE_N_GRANULARITY,
@@ -54,10 +55,9 @@ from .instruction_defs import (
 #: Barrier counts shared by the scheduler and PyVM handlers.
 EXPECTED = barrier_expected_table()
 
-#: Reading a barrier counter forces a device sync, so the ~27k spin checks in a full
-#: decode step cost real wall-clock.  They are on by default (the verifier relies on
-#: them); set QWEN_MOE_A2_7B_PYVM_BARRIER_CHECKS=0 to run the handlers without them.
-#: Barrier *signals* are always written -- only the waits are skippable.
+#: Reading a barrier counter forces a device sync, so spin checks in a full decode
+#: step add host overhead. Enabled by default; set QWEN_MOE_A2_7B_PYVM_BARRIER_CHECKS=0
+#: to run the handlers without wait checks (barrier signals are always written).
 BARRIER_CHECKS = os.environ.get(
     "QWEN_MOE_A2_7B_PYVM_BARRIER_CHECKS", "1"
 ).strip().lower() not in {"0", "false", "no", "off"}
@@ -206,15 +206,18 @@ def rms_qkvproj_gemv_rope(globs: Globals, ins: RMS_QKVProj_GEMV_RoPE) -> None:
 
 
 def decode_attention_split_kv(globs: Globals, ins: DecodeAttentionSplitKV) -> None:
-    """One (kv_head, partial) split-KV attention shard -> attn_{out,lse}_intermediates.
-
-    Waits: `barriers[L, 0, {q_head, 16+kv_head, 32+kv_head}] == 8`.
-    Signals: `barriers[L, 1, q_head] += 1`.
-    """
+    """Compute one SplitKV shard or write final BF16 attention for P=1."""
     cfg = QwenMoeConfig
     layer_idx = ins.layer_idx
     kv_head_idx = ins.kv_head_idx
     gqa = cfg.num_attention_heads // cfg.num_key_value_heads  # MHA -> 1
+
+    seq_len = (int(globs.position_id) if globs.position_id is not None else 0) + 1
+    active_parts = min(ins.num_partials, select_num_partials(seq_len))
+    if not 0 <= ins.partial_idx < ins.num_partials:
+        raise ValueError("invalid SplitKV partial index")
+    if ins.partial_idx >= active_parts:
+        return
 
     for i in range(gqa):
         _wait(
@@ -231,9 +234,8 @@ def decode_attention_split_kv(globs: Globals, ins: DecodeAttentionSplitKV) -> No
     )
 
     kv_block_size = cfg.attn_kv_block_size
-    seq_len = (int(globs.position_id) if globs.position_id is not None else 0) + 1
     total_blocks = math.ceil(seq_len / kv_block_size)
-    blocks_per_partial = math.ceil(total_blocks / ins.num_partials)
+    blocks_per_partial = math.ceil(total_blocks / active_parts)
     start_block = ins.partial_idx * blocks_per_partial
     end_block = min(start_block + blocks_per_partial, total_blocks)
     start_token = start_block * kv_block_size
@@ -257,8 +259,12 @@ def decode_attention_split_kv(globs: Globals, ins: DecodeAttentionSplitKV) -> No
         v = globs.v_cache[layer_idx, 0, start_token:end_token, kv_head_idx, :].float()
         scaled_qk = torch.matmul(q.float(), k.transpose(0, 1)) / math.sqrt(cfg.head_dim)
         probs = torch.softmax(scaled_qk, dim=-1)
-        lse = torch.logsumexp(scaled_qk, dim=-1) / math.log(2)
         out = torch.matmul(probs, v)
+        if active_parts == 1:
+            globs.attn_out.view(cfg.num_attention_heads, -1)[head_start:head_end] = out
+            _bar(globs, layer_idx, BARRIER_ROW_ATTN_REDUCTION)[0] += gqa
+            return
+        lse = torch.logsumexp(scaled_qk, dim=-1) / math.log(2)
 
     globs.attn_lse_intermediates[head_start:head_end, ins.partial_idx] = lse
     globs.attn_out_intermediates[head_start:head_end, ins.partial_idx, :] = out.to(
@@ -274,24 +280,31 @@ def decode_attention_split_kv(globs: Globals, ins: DecodeAttentionSplitKV) -> No
 
 
 def decode_attention_reduction(globs: Globals, ins: DecodeAttentionReduction) -> None:
-    """LSE-weighted reduction over the split-KV partials of 4 Q heads -> attn_out.
-
-    Waits: `barriers[L, 1, head_start + i] == num_partials`, i in 0..3.
-    Signals: `barriers[L, 2, 0] += 4`.
-    """
+    """Merge a Q head's SplitKV partials and signal completion to OProj."""
     cfg = QwenMoeConfig
     layer_idx = ins.layer_idx
     size = cfg.attn_reduction_size
     head_start = ins.head_start_idx
 
+    seq_len = (int(globs.position_id) if globs.position_id is not None else 0) + 1
+    active_parts = min(ins.num_partials, select_num_partials(seq_len))
+    if active_parts == 1:
+        return
+
     for i in range(size):
         _wait(
             globs, layer_idx, BARRIER_ROW_ATTN_PARTIAL, head_start + i,
-            ins.num_partials, "op3 attention partial",
+            active_parts, "op3 attention partial",
         )
 
+    indices = ins.reduction_list
+    if len(indices) == ins.num_partials:
+        indices = indices[:active_parts]
+    if not indices or len(indices) > active_parts or any(i < 0 or i >= active_parts for i in indices):
+        raise ValueError("invalid active SplitKV reduction list")
+
     idx = torch.tensor(
-        ins.reduction_list, dtype=torch.long, device=globs.hidden_states.device
+        indices, dtype=torch.long, device=globs.hidden_states.device
     )
     lses = globs.attn_lse_intermediates[head_start : head_start + size][:, idx]
     outs = globs.attn_out_intermediates[head_start : head_start + size][:, idx, :]
@@ -353,7 +366,7 @@ def router_gemv(globs: Globals, ins: Router_GEMV) -> None:
 
     `tile_N_*` counts experts (granularity 1).  The instruction with
     `write_normed_hidden == 1` additionally publishes `normed_hidden_states` and raises
-    `barriers[L, 7, 1]` -- see module docstring D2.
+    `barriers[L, 7, 1]`.
 
     Waits: `barriers[L, 3, 0] == 128`.
     Signals: `barriers[L, 7, 0] += (end - start)`; plus `barriers[L, 7, 1] += 1` once.
@@ -423,9 +436,7 @@ def router_softmax_topk(globs: Globals, ins: Router_SoftmaxTopK) -> None:
 def shared_expert_upgate_silu(globs: Globals, ins: SharedExpert_UpGate_SiLU) -> None:
     """Shared expert gate/up GEMV + SiLU over shared intermediate blocks [start, end).
 
-    Reads `normed_hidden_states` (published by opcode 8) -- it does NOT recompute the
-    RMSNorm.  `init_shared_out == 1` zeroes `shared_out` so the opcode 11 split-K
-    segments can all accumulate without a first-writer special case.
+    Reads `normed_hidden_states` published by opcode 8.
 
     Waits: `barriers[L, 7, 1] == 1`.  Signals: `barriers[L, 9, 0] += tile blocks`.
     """
@@ -434,8 +445,6 @@ def shared_expert_upgate_silu(globs: Globals, ins: SharedExpert_UpGate_SiLU) -> 
         globs, layer_idx, BARRIER_ROW_ROUTER_GEMV, BARRIER_SLOT_NORMED_HIDDEN,
         EXPECTED["op10@row7.slot1"], "op10 normed_hidden_states published",
     )
-    if ins.init_shared_out:
-        globs.shared_out.zero_()
 
     normed = globs.normed_hidden_states.reshape(-1)
     n_start, n_end = _elems(ins.tile_N_start_idx, ins.tile_N_end_idx, ins.tile_N_granularity)
@@ -455,7 +464,7 @@ def shared_expert_upgate_silu(globs: Globals, ins: SharedExpert_UpGate_SiLU) -> 
 
 
 def shared_expert_downproj(globs: Globals, ins: SharedExpert_DownProj) -> None:
-    """Shared expert down_proj, one K slice of 1408 -> accumulate into shared_out.
+    """Shared expert down_proj, one K slice of 1408 -> one FP32 row in shared_out_partials.
 
     Waits: `barriers[L, 9, 0] == 352`.
     Signals: `barriers[L, 10, t] += 1` for every output tile `t` it touches, so each of
@@ -474,10 +483,7 @@ def shared_expert_downproj(globs: Globals, ins: SharedExpert_DownProj) -> None:
 
     mat = globs.shared_expert_down_proj_weights[layer_idx][n_start:n_end, k_start:k_end]
     vec = globs.shared_expert_silu_out.reshape(-1)[k_start:k_end]
-    partial = _gemv(mat, vec)
-
-    shared_out = globs.shared_out.reshape(-1)
-    shared_out[n_start:n_end] = shared_out[n_start:n_end] + partial.to(shared_out.dtype)
+    globs.shared_out_partials[ins.split_K_idx, n_start:n_end] = _gemv(mat.float(), vec)
 
     bar = _bar(globs, layer_idx, BARRIER_ROW_SHARED_DOWNPROJ)
     bar[ins.tile_N_start_idx : ins.tile_N_end_idx] += 1
@@ -522,16 +528,12 @@ def routed_expert_upgate_silu(globs: Globals, ins: RoutedExpert_UpGate_SiLU) -> 
 
 
 # ---------------------------------------------------------------------------------
-# opcode 13 -- RoutedExpert_DownProj  (pure GEMV on H100; see module docstring D1)
+# opcode 13 -- RoutedExpert_DownProj
 # ---------------------------------------------------------------------------------
 
 
 def routed_expert_downproj(globs: Globals, ins: RoutedExpert_DownProj) -> None:
-    """Routed expert down_proj GEMV x routing weight -> fp32 accumulate into routed_out_f32.
-
-    There is deliberately **no combine tail** here (H100 delta D1): the combine is
-    opcode 14.  `routed_out_f32` is not zeroed here either -- opcode 14 of the previous
-    layer left it at zero (and L1 allocated it zeroed).
+    """Routed expert down_proj GEMV x routing weight -> one FP32 row in routed_out_partials.
 
     Waits: `barriers[L, 11, 0] == 352`.
     Signals: `barriers[L, 12, t] += 1` per output tile, so each of the 128 slots ends at
@@ -551,9 +553,8 @@ def routed_expert_downproj(globs: Globals, ins: RoutedExpert_DownProj) -> None:
     vec = globs.routed_silu_buffer[ins.expert_idx].reshape(-1)
     n_start, n_end = _elems(ins.tile_N_start_idx, ins.tile_N_end_idx, ins.tile_N_granularity)
 
-    partial = _gemv(mat[n_start:n_end], vec)
-    accum = globs.routed_out_f32.reshape(-1)
-    accum[n_start:n_end] += partial.float() * weight
+    partial = _gemv(mat[n_start:n_end].float(), vec)
+    globs.routed_out_partials[ins.expert_idx, n_start:n_end] = partial * weight
 
     bar = _bar(globs, layer_idx, BARRIER_ROW_ROUTED_DOWNPROJ)
     bar[ins.tile_N_start_idx : ins.tile_N_end_idx] += 1
@@ -571,9 +572,8 @@ def moe_combine_commit(globs: Globals, ins: MoE_Combine_Commit) -> None:
       1. `gate = sigmoid(dot(shared_expert_gate_weights[L], normed_hidden_states))`
          -- `shared_expert_gate_weights` is `(L, 1, 2048)`, so `[L]` is `(1, 2048)`.
       2. spin on `barriers[L, 10, t] >= 4` and `barriers[L, 12, t] >= 4`;
-      3. `hidden_states[t] += routed_out_f32[t] + gate * shared_out[t]`;
-      4. `routed_out_f32[t] = 0` (next layer starts from a clean accumulator);
-      5. `barriers[L, 13, 0] += 1`.
+      3. reduce FP32 partials in slot order and commit the residual in BF16;
+      4. `barriers[L, 13, 0] += 1`.
 
     Each instruction computes the gate directly from route-owned tensors.
     """
@@ -594,15 +594,13 @@ def moe_combine_commit(globs: Globals, ins: MoE_Combine_Commit) -> None:
 
     n_start, n_end = _elems(ins.tile_N_start_idx, ins.tile_N_end_idx, ins.tile_N_granularity)
     hidden = globs.hidden_states.reshape(-1)
-    routed = globs.routed_out_f32.reshape(-1)
-    shared = globs.shared_out.reshape(-1)
-    # fp32 throughout, one rounding to bf16 at the end.
+    s0, s1, s2, s3 = globs.shared_out_partials[:, n_start:n_end].unbind()
+    r0, r1, r2, r3 = globs.routed_out_partials[:, n_start:n_end].unbind()
+    shared = ((s0 + s1) + s2) + s3
+    routed = ((r0 + r1) + r2) + r3
     hidden[n_start:n_end] = (
-        hidden[n_start:n_end].float()
-        + routed[n_start:n_end]
-        + gate * shared[n_start:n_end].float()
+        (hidden[n_start:n_end].float() + routed) + gate * shared
     ).to(hidden.dtype)
-    routed[n_start:n_end] = 0.0
 
     _bar(globs, layer_idx, BARRIER_ROW_COMBINE_COMMIT)[0] += (
         ins.tile_N_end_idx - ins.tile_N_start_idx

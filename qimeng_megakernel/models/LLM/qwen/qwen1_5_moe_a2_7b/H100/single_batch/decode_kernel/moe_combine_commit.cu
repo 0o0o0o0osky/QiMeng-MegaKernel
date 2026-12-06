@@ -1,206 +1,112 @@
 #pragma once
-#include "instruction_list.cuh"
+
+#include "include/barrier.cuh"
+#include "include/gemv/bulk_gemv.cuh"
 
 // ============================================================================
-// opcode 14 — MoE_Combine_Commit
+// Opcode 14 — MoE_Combine_Commit
+//   ins = [14, layer, start_blk, end_blk, tile_N_gran(16)]
 //
-// 128 instructions per layer, one 16-element hidden tile each. Opcode 14 owns
-// the shared/routed combine and commits the next hidden state.
-//
-// Static instruction layout (5 words)
-//   [0] opcode = 14
-//   [1] layer_idx           0..23
-//   [2] tile_N_start_idx    0..127
-//   [3] tile_N_end_idx      == tile_N_start_idx + 1  (1 tile per instruction)
-//   [4] tile_N_granularity  == 16
-//
-// consumer sequence
-//   1. gate = sigmoid( dot( shared_expert_gate_weights[L], normed_hidden_states ) )
-//      2048-wide dot over the native [24, 2048] gate-weight view.
-//   2. spin until BOTH
-//        Bar[L, BARRIER_ROW(OPCODE_SHARED_EXPERT_DOWNPROJ),  t] >= 4
-//        Bar[L, BARRIER_ROW(OPCODE_ROUTED_EXPERT_DOWNPROJ),  t] >= 4
-//      for every t in [tile_N_start_idx, tile_N_end_idx).
-//   3. hidden_states[i] = bf16( f32(hidden_states[i])
-//                             + routed_out_f32[i]
-//                             + gate * f32(shared_out[i]) )
-//      The final bf16 store performs one rounding after the fp32 combine.
-//   4. routed_out_f32[i] = 0   — clears the accumulator for the next layer.
-//   5. Bar[L, BARRIER_ROW(OPCODE_MOE_COMBINE_COMMIT), 0] += 1  (per tile block)
-//      after tma::store_async_wait().
-//
-// reads   normed_hidden_states, shared_expert_gate_weights[L],
-//         routed_out_f32[tile], shared_out[tile]
-// writes  hidden_states[tile] +=, routed_out_f32[tile] = 0
-//
-// downstream: op1 of layer L+1 (and op7 after layer 23) waits for
-//   Bar[L, BARRIER_ROW(OPCODE_MOE_COMBINE_COMMIT), 0] >= 128.
-//
-// Each tile instruction computes its gate directly from the route-owned tensors.
-// ============================================================================
-//
-// IMPLEMENTATION NOTES
-// --------------------
-// * No pages, no semaphores, no TMA.  The gate dot is 16 warps x 128 columns
-//   of direct gmem->register `warp::load`s reduced through the instruction
-//   scratch; the tile itself is 16 elements, written with plain global stores.
-//   The loader therefore releases all 13 pages immediately. `__threadfence()`
-//   orders tile stores before the completion counter.
-// * The two per-tile spins are executed by all 32 lanes of warp 0, so every
-//   lane that later reads `routed_out_f32` / `shared_out` has issued its own
-//   acquire fence.
-// * The arithmetic is spelled with `__fadd_rn` / `__fmul_rn` so that the
-//   single fp32 rounding chain exactly matches the Python VM (PyVM)
-//   `(hidden.float() + routed) + gate * shared.float()` and cannot be
-//   contracted into an FMA by the compiler.
+// 1. All 16 warps compute `gate = sigmoid(<shared_expert_gate_weights[L], normed_hidden>)`.
+// 2. For each tile `t` in `[start_blk, end_blk)`, wait on `SharedDownProj[t] >= 4`
+//    and `RoutedDownProj[t] >= 4`.
+// 3. Reduce `[4, 2048]` FP32 shared and routed partials in fixed `__fadd_rn` order
+//    (slot 0 -> 1 -> 2 -> 3) and commit BF16 residual to `hidden_states`:
+//      hidden[i] = bf16((f32(hidden[i]) + routed) + gate * shared)
 // ============================================================================
 
-template <typename Config, typename Globals> struct moe_combine_commit {
-    static constexpr int opcode = OPCODE_MOE_COMBINE_COMMIT;
+namespace qwen_moe {
 
-    // Four shared split-K segments and four routed slots feed each tile.
-    static constexpr int EXPECTED_SHARED_SPLIT_K = 4;
-    static constexpr int EXPECTED_ROUTED_SLOTS = 4;
-    static_assert(EXPECTED_SHARED_SPLIT_K == Globals::shared_intermediate_dim /
-                                                 Globals::split_k_shared,
-                  "op11 signals once per split-K segment");
-    static_assert(EXPECTED_ROUTED_SLOTS == Globals::num_experts_per_tok,
-                  "op13 signals once per top-k slot");
+template <class Config, class Step>
+struct MoeCombineCommitOp {
+    static constexpr int opcode = MoeCombine;
+    static constexpr bool publishes_barrier = false;
 
-    static constexpr int COLS_PER_WARP =
-        Globals::hidden_dim / Config::NUM_CONSUMER_WARPS; // 128
-    using rv_b = kittens::rv_bf<COLS_PER_WARP>;
-    static constexpr int RV_OUTER = rv_b::outer_dim;
-    static constexpr int TILE = Globals::matvec_block_size; // 16
-
-    struct parsed_instruction {
-        int layer_idx, start_block_idx, end_block_idx, iters;
-        __device__ inline parsed_instruction(
-            typename Config::instruction_t &instruction) {
-            layer_idx = instruction[1];
-            start_block_idx = instruction[2];
-            end_block_idx = instruction[3];
-            iters = end_block_idx - start_block_idx;
-        }
-        __device__ inline parsed_instruction(megakernel::state<Config> &s)
-            : parsed_instruction(s.instruction()) {}
+    struct alignas(128) scratchpad {
+        alignas(16) float partials[kWarps];
     };
 
-    struct controller {
-        static __device__ int
-        release_lid(const Globals &g,
-                    typename Config::instruction_t &instruction, int &query) {
-            return query;
-        }
-        static __device__ int init_semaphores(const Globals &g,
-                                              megakernel::state<Config> &s) {
-            return 0;
-        }
-    };
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
 
-    struct loader {
-        static __device__ void run(const Globals &g,
-                                   megakernel::state<Config> &s) {
-            if (kittens::laneid() < Config::NUM_PAGES) {
-                auto pid = s.pid(kittens::laneid());
-                s.wait_page_ready(pid);
-                s.finish_page(pid, Config::NUM_CONSUMER_WARPS);
+        // Slot 1: Parse + bounds validation
+        const int layer = ins[1];
+        const int start_blk = ins[2];
+        const int end_blk = ins[3];
+        if (unsigned(layer) >= unsigned(kLayers) ||
+            start_blk < 0 || end_blk < start_blk || end_blk > kHiddenBlocks) {
+            asm volatile("trap;");
+        }
+
+        // Slot 2a: Ensure normed_hidden_states is published before hoisting gate dot
+        megakernel::await_count(counter(g, layer, RouterGemv, 1), 1);
+
+        // Slot 3: Cooperative CTA-wide gate dot product (4 bf16/thread, coalesced 8B)
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int col_base = tid * 4;
+
+        const gemv::Vector4 gate_w = *reinterpret_cast<const gemv::Vector4 *>(
+            g.shared_expert_gate_weights.ptr(0, 0, layer, col_base));
+        const gemv::Vector4 normed =
+            *reinterpret_cast<const gemv::Vector4 *>(g.normed_hidden_states.raw_ptr + col_base);
+
+        float acc = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc = fmaf(__bfloat162float(gate_w.x[j]), __bfloat162float(normed.x[j]), acc);
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            acc += __shfl_xor_sync(0xffffffffu, acc, d);
+        }
+        if (lane == 0) {
+            sp.partials[warp] = acc;
+        }
+        __syncthreads();
+
+        // Slot 2b, 4 & 5: Warp 0 waits per tile and reduces FP32 partials in fixed order
+        if (warp == 0) {
+            float dot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) {
+                dot += sp.partials[w];
             }
-        }
-    };
+            const float gate = 1.0f / (1.0f + expf(-dot));
 
-    struct launcher {
-        static __device__ void run(const Globals &g,
-                                   megakernel::state<Config> &s) {
-            if (kittens::laneid() == 0) {
-#ifdef KITTENS_BLACKWELL
-                s.wait_tensor_ready();
-                arrive(s.tensor_finished, Config::NUM_CONSUMER_WARPS);
-#endif
-            }
-        }
-    };
+            for (int t = start_blk; t < end_blk; ++t) {
+                // Every lane of warp 0 acquires so every reading lane has its own acquire fence
+                megakernel::acquire_count(counter(g, layer, SharedDownProj, t), kSharedSplitK);
+                megakernel::acquire_count(counter(g, layer, RoutedDownProj, t), kExpertsPerTok);
 
-    struct consumer {
-        static __device__ void run(const Globals &g,
-                                   megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            const int warpid = kittens::warpid();
-            const int laneid = kittens::laneid();
-
-            // ---- step 1: gate = sigmoid(<gate_w[L], normed_hidden>) --------
-            // normed_hidden_states was published by op8 and is transitively
-            // guaranteed by the op11 / op13 counters spun on below, but the
-            // dot is hoisted above the spin exactly as the dependency order requires.
-            // The gmem->rv overload takes `coord<rv<...>>` in a deduced
-            // position: a bare `coord<>` fails deduction.  `c` is in units of
-            // rv::length (= COLS_PER_WARP).
-            rv_b gate_w, normed;
-            kittens::warp::load(
-                gate_w, g.shared_expert_gate_weights,
-                kittens::coord<rv_b>{0, 0, inst.layer_idx, warpid});
-            kittens::warp::load(normed, g.normed_hidden_states,
-                                kittens::coord<rv_b>{0, 0, 0, warpid});
-
-            float acc = 0.f;
-#pragma unroll
-            for (int i = 0; i < RV_OUTER; i++)
-                acc += __bfloat162float(gate_w[i][0]) *
-                       __bfloat162float(normed[i][0]);
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1)
-                acc += __shfl_xor_sync(0xffffffff, acc, off);
-
-            float *scratch = (float *)s.scratch();
-            if (laneid == 0) scratch[warpid] = acc;
-            kittens::group<Config::NUM_CONSUMER_WARPS>::sync(8);
-
-            if (warpid != 0) return; // the tile itself is 16 elements
-
-            float dot = 0.f;
-#pragma unroll
-            for (int i = 0; i < Config::NUM_CONSUMER_WARPS; i++)
-                dot += scratch[i];
-            const float gate = 1.0f / (1.0f + __expf(-dot));
-
-            for (int t = inst.start_block_idx; t < inst.end_block_idx; t++) {
-                // ---- step 2: both per-tile counters (all lanes -> all fence)
-                megakernel::mk_barrier_wait(
-                    (volatile int32_t *)&g.Bar[{
-                        inst.layer_idx,
-                        BARRIER_ROW(OPCODE_SHARED_EXPERT_DOWNPROJ), t}],
-                    EXPECTED_SHARED_SPLIT_K);
-                megakernel::mk_barrier_wait(
-                    (volatile int32_t *)&g.Bar[{
-                        inst.layer_idx,
-                        BARRIER_ROW(OPCODE_ROUTED_EXPERT_DOWNPROJ), t}],
-                    EXPECTED_ROUTED_SLOTS);
-
-                // ---- steps 3 + 4: one fp32 rounding, then clear ------------
-                if (laneid < TILE) {
-                    const kittens::coord<> at{0, 0, 0, t * TILE + laneid};
-                    const float h = __bfloat162float(g.hidden_states[at]);
-                    const float r = g.routed_out_f32[at];
-                    const float sh = __bfloat162float(g.shared_out[at]);
-                    const float v =
-                        __fadd_rn(__fadd_rn(h, r), __fmul_rn(gate, sh));
-                    g.hidden_states[at] = __float2bfloat16(v);
-                    g.routed_out_f32[at] = 0.f;
+                if (lane < kTile) {
+                    const int i = t * kTile + lane;
+                    const float *shared = g.shared_out_partials.raw_ptr + i;
+                    const float *routed = g.routed_out_partials.raw_ptr + i;
+                    const float h = __bfloat162float(g.hidden_states.raw_ptr[i]);
+                    const float s0 = shared[0];
+                    const float s1 = shared[1 * kHidden];
+                    const float s2 = shared[2 * kHidden];
+                    const float s3 = shared[3 * kHidden];
+                    const float r0 = routed[0];
+                    const float r1 = routed[1 * kHidden];
+                    const float r2 = routed[2 * kHidden];
+                    const float r3 = routed[3 * kHidden];
+                    const float sh = __fadd_rn(__fadd_rn(__fadd_rn(s0, s1), s2), s3);
+                    const float r = __fadd_rn(__fadd_rn(__fadd_rn(r0, r1), r2), r3);
+                    g.hidden_states.raw_ptr[i] =
+                        __float2bfloat16_rn(__fadd_rn(__fadd_rn(h, r), __fmul_rn(gate, sh)));
                 }
-                kittens::warp::sync();
+                __syncwarp();
             }
-
-            // ---- step 5 ----------------------------------------------------
-            __threadfence();
-            kittens::warp::sync();
-            if (laneid == 0)
-                atomicAdd(&g.Bar[{inst.layer_idx, BARRIER_ROW(opcode), 0}],
-                          inst.iters);
         }
-    };
 
-    struct storer {
-        static __device__ void run(const Globals &g,
-                                   megakernel::state<Config> &s) {}
-    };
+        // Slot 6: Publish committed hidden tiles to next layer's QKV / terminal LMHead
+        megakernel::publish_count(counter(g, layer, MoeCombine, 0), end_blk - start_blk);
+        return 0;
+    }
 };
+
+}  // namespace qwen_moe

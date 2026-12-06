@@ -10,6 +10,7 @@ from .instruction_defs import (
     RMS_LMHead_GEMV,
     RMS_QKV_BLOCK_SIZE,
     TILE_N_GRANULARITY,
+    DOWNPROJ_BLOCK_SIZE,
     NUM_DOWNPROJ_SPLIT_K,
     SPLIT_K_GRANULARITY,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "RMS_LMHead_GEMV",
     "RMS_QKV_BLOCK_SIZE",
     "TILE_N_GRANULARITY",
+    "DOWNPROJ_BLOCK_SIZE",
     "NUM_DOWNPROJ_SPLIT_K",
     "SPLIT_K_GRANULARITY",
     "scheduler",

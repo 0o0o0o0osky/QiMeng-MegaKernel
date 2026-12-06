@@ -9,8 +9,7 @@ from .instruction_defs import (
     DownProj_GEMV_Residual,
     RMS_LMHead_GEMV,
     TILE_N_GRANULARITY,
-    NUM_DOWNPROJ_SPLIT_K,
-    DOWNPROJ_BARRIER_COUNT,
+    EXPECTED_DOWNPROJ_ARRIVALS,
 )
 from . import scheduler
 from . import instruction_defs
@@ -26,8 +25,7 @@ __all__ = [
     "DownProj_GEMV_Residual",
     "RMS_LMHead_GEMV",
     "TILE_N_GRANULARITY",
-    "NUM_DOWNPROJ_SPLIT_K",
-    "DOWNPROJ_BARRIER_COUNT",
+    "EXPECTED_DOWNPROJ_ARRIVALS",
     "scheduler",
     "instruction_defs",
     "python_vm",

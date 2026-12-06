@@ -1,161 +1,123 @@
-#include "instruction_list.cuh"
-#include "utils.cuh"
+#pragma once
 
-using namespace kittens;
-using namespace megakernel;
+#include "include/barrier.cuh"
+#include "include/gemv/bulk_gemv.cuh"
 
-using globals = qwen_2_5_3b_globals;
+// ============================================================================
+// rms_upgate_gemv_silu.cu: Fused RMSNorm + pipelined Up/Gate bulk GEMV + SiLU
+// with per-bucket incremental barrier publishing (5 x 2048 + 768 tail).
+// ============================================================================
 
-// Same as LLaMA 1B: rms_matvec_pipeline with 3 output stages (hidden_dim, 16 warps).
-template <typename Config, typename Globals>
-struct rms_upgate_silu {
-    static constexpr int opcode = OPCODE_RMS_UPGATE_SILU;
-    static constexpr int prev_opcode = OPCODE_O_PROJ_RESIDUAL;
-    static constexpr int EXPECTED_ARRIVAL_COUNT =
-        Globals::hidden_dim / Globals::matvec_block_size;
+namespace qwen25 {
 
-    struct parsed_instruction {
-        int layer_idx, num_blocks, iters;
-        int *block_idxs;
-        __device__ inline parsed_instruction(
-            typename Config::instruction_t &instruction) {
-            layer_idx = instruction[1];
-            num_blocks = instruction[3];
-            iters = 2 * num_blocks;
-            block_idxs = instruction + 4;
-        }
-        __device__ inline parsed_instruction(megakernel::state<Config> &s)
-            : parsed_instruction(s.instruction()) {}
+template <class Config, class Step>
+struct RmsUpGateGemvSiluOp {
+    static constexpr int opcode = UpGate;
+    static constexpr bool publishes_barrier = false;
+
+    static constexpr int kStageBytes = kTile * kHidden * sizeof(bf16);
+    static_assert(Config::NUM_WARPS == kTile, "1 warp per output row");
+
+    struct alignas(128) scratchpad {
+        alignas(128) unsigned char stages[2 * kStageBytes];
+        alignas(16) bf16 act_smem[kHidden];
+        alignas(16) float warp_sq[Config::NUM_WARPS];
+        qimeng_megakernel::hopper::gemv::UnhintedBulkTiles<kStageBytes> buf;
     };
 
-    struct pipeline_specifics {
-        static __device__ inline void gmem_wait(const Globals &g,
-                                                megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            megakernel::mk_barrier_wait(
-                (volatile int32_t *)&g.Bar[{inst.layer_idx,
-                                             BARRIER_ROW(prev_opcode), 0}],
-                EXPECTED_ARRIVAL_COUNT);
+    static_assert(sizeof(scratchpad) <= size_t(Config::DYNAMIC_SHARED_MEMORY) - 1024,
+                  "RmsUpGateGemvSiluOp scratchpad exceeds DYNAMIC_SHARED_MEMORY budget");
+
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+using qimeng_megakernel::hopper::gemv::UnhintedBulkTiles;
+        using qimeng_megakernel::hopper::gemv::dot_warp;
+        using qimeng_megakernel::hopper::gemv::rms_norm_to_smem;
+
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
+
+        // Slot 1: Parse + bounds validation
+        const int layer = ins[1];
+        const int count = ins[3];
+        if (unsigned(layer) >= unsigned(kLayers) || ins[2] != 0 ||
+            count < 0 || count > Config::INSTRUCTION_WIDTH - 4) {
+            asm volatile("trap;");
         }
 
-        static __device__ inline void
-        load_iter(megakernel::state<Config> &s, const globals &g, parsed_instruction &inst,
-                  int iter, int col_idx, kittens::st_bf<16, 512> &weight_chunk,
-                  kittens::semaphore &sem) {
-            auto block_idx = inst.block_idxs[iter / 2];
-            if (iter % 2 == 0) {
-                kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                    weight_chunk, g.up_weights,
-                    {inst.layer_idx, block_idx, col_idx}, sem);
-            } else {
-                kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                    weight_chunk, g.gate_weights,
-                    {inst.layer_idx, block_idx, col_idx}, sem);
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const size_t layer_off = size_t(layer) * kIntermediate * kHidden;
+
+        auto load_up = [&](int blk) {
+            if (unsigned(blk) >= unsigned(kUpGateOutputBlocks)) {
+                asm volatile("trap;");
+            }
+            sp.buf.load(sp.stages, 0,
+                        g.up_weights.raw_ptr + layer_off + size_t(blk) * kTile * kHidden,
+                        kTile * kHidden);
+        };
+        auto load_gate = [&](int blk) {
+            sp.buf.load(sp.stages, 1,
+                        g.gate_weights.raw_ptr + layer_off + size_t(blk) * kTile * kHidden,
+                        kTile * kHidden);
+        };
+
+        // Slot 2: Pre-wait norm + up[0] prefetch + dependency wait
+        sp.buf.init();
+        const uint2 norm_w =
+            reinterpret_cast<const uint2 *>(g.mlp_norm_weights.raw_ptr + size_t(layer) * kHidden)[tid];
+        if (count > 0) {
+            load_up(ins[4]);
+        }
+        megakernel::await_count(g.counter(layer, BARRIER_ROW(OProj), 0), kHidden / kTile);
+
+        // Slot 3: Cooperative RMSNorm into SMEM
+        rms_norm_to_smem<kHidden, Config::NUM_THREADS>(
+            g.hidden_states.raw_ptr, norm_w, g.rms_norm_eps, sp.act_smem, sp.warp_sq);
+
+        // Slot 4, 5 & 6: Ping-pong stage 0 (Up) and stage 1 (Gate) with
+        // immediate per-bucket release publishing so DownProj overlaps tail UpGate.
+        for (int i = 0; i < count; ++i) {
+            const int blk = ins[4 + i];
+            const int phase = i & 1;
+
+            load_gate(blk);
+            sp.buf.wait(0, phase);
+            const float up_val = dot_warp<kHidden>(
+                sp.act_smem,
+                UnhintedBulkTiles<kStageBytes>::stage_ptr(sp.stages, 0) + size_t(warp) * kHidden);
+            __syncthreads();
+
+            if (i + 1 < count) {
+                load_up(ins[4 + i + 1]);
+            }
+            sp.buf.wait(1, phase);
+            const float gate_val = dot_warp<kHidden>(
+                sp.act_smem,
+                UnhintedBulkTiles<kStageBytes>::stage_ptr(sp.stages, 1) + size_t(warp) * kHidden);
+            if (lane == 0) {
+                const float silu = gate_val / (1.0f + expf(-gate_val));
+                g.silu_out.raw_ptr[blk * kTile + warp] = __float2bfloat16_rn(silu * up_val);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const int bucket = blk / kUpGateBlocksPerBucket;
+                megakernel::publish_count_lane(
+                    g.counter(layer, BARRIER_ROW(opcode), bucket), 1);
+                if (i + 1 == count) {
+                    megakernel::mbarrier_inval(sp.buf.mbar.ptr(0));
+                    megakernel::mbarrier_inval(sp.buf.mbar.ptr(1));
+                }
             }
         }
-
-        static __device__ inline void store(megakernel::state<Config> &s, const Globals &g,
-                                            parsed_instruction &inst,
-                                            int output_idx, int output_stage) {
-            if (output_idx % 2 == 0) {
-                return;
-            }
-
-            auto true_output_idx = output_idx / 2;
-            auto prev_output_idx = (output_idx - 1);
-            auto prev_output_stage = prev_output_idx % pipeline::OUTPUT_PIPELINE_STAGES;
-
-            int block_idx = inst.block_idxs[true_output_idx];
-
-            uint8_t *output_scratch_start =
-                pipeline::get_output_start(s, output_stage);
-            uint8_t *prev_output_scratch_start =
-                pipeline::get_output_start(s, prev_output_stage);
-
-            kittens::sv_bf<16> &out_smem =
-                *reinterpret_cast<kittens::sv_bf<16> *>(output_scratch_start);
-
-            kittens::rv_fl<16> up_out, gate_out, gate_scratch;
-
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(
-                prev_output_scratch_start, up_out);
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(
-                output_scratch_start, gate_out);
-
-            kittens::warp::mul(gate_scratch, gate_out, -1.f);
-            kittens::warp::exp(gate_scratch, gate_scratch);
-            kittens::warp::add(gate_scratch, gate_scratch, 1.f);
-            kittens::warp::div(gate_out, gate_out, gate_scratch);
-
-            kittens::warp::mul(gate_out, up_out, gate_out);
-
-            kittens::warp::sync();
-
-            kittens::warp::store(out_smem, gate_out);
-
-            kittens::warp::sync();
-
-            if (kittens::laneid() == 0) {
-                kittens::tma::store_async<cache_policy::EVICT_LAST>(g.silu_out, out_smem,
-                                                           {block_idx});
-                kittens::tma::store_async_wait();
-                asm volatile("fence.proxy.async.global;" ::: "memory");
-
-                parsed_instruction inst{s};
-                atomicAdd(
-                    &g.Bar[{inst.layer_idx, BARRIER_ROW(opcode),
-                            block_idx /
-                                QWEN_3B_UPGATE_BLOCKS_PER_SIGNAL_BUCKET}],
-                    1);
-            }
-
-            kittens::warp::sync();
+        if (count == 0) {
+            sp.buf.inval();
+        } else {
+            __syncthreads();
         }
-    };
-
-    using pipeline =
-        rms_matvec_pipeline<Config, Globals, parsed_instruction,
-                            pipeline_specifics, &Globals::hidden_states,
-                            &Globals::mlp_norm_weights>;
-    static_assert(pipeline::OUTPUT_PIPELINE_STAGES == 3,
-                  "Qwen uses 3-stage pipeline (same as LLaMA 1B)");
-
-    struct controller {
-        static __device__ int
-        release_lid(const Globals &g,
-                    typename Config::instruction_t &instruction, int &query) {
-            return pipeline::release_lid(g, instruction, query);
-        }
-        static __device__ int init_semaphores(const Globals &g,
-                                              megakernel::state<Config> &s) {
-            return pipeline::init_semaphores(s);
-        }
-    };
-
-    struct loader {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            pipeline::loader_loop(s, g, inst.layer_idx);
-        }
-    };
-
-    struct launcher {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::launcher_loop(s, g);
-        }
-    };
-
-    struct consumer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::consumer_loop(s, g);
-        }
-    };
-
-    struct storer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::storer_loop<2>(s, g);
-        }
-    };
+        return 0;
+    }
 };
+
+}  // namespace qwen25

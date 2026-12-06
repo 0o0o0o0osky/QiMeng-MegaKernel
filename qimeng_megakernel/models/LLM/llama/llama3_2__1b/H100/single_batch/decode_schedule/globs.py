@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
@@ -39,3 +39,10 @@ class Globals:
     hidden_states_seq: Optional[torch.Tensor] = None  # [S, hidden_size]
     prefill_q_seq: Optional[torch.Tensor] = None    # [S, n_heads, head_dim] for causal SDPA
     attn_out_seq: Optional[torch.Tensor] = None    # [S, n_heads * head_dim] before o_proj
+
+    decode_state: Optional[torch.Tensor] = None  # int32 [position, barrier bank, auto-advance]
+    _mk_instruction_copy: Optional[torch.Tensor] = field(default=None, init=False, repr=False)
+    # Aliases retain the original storage metadata to detect resize_ and set_.
+    _mk_aliases: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict, init=False, repr=False
+    )

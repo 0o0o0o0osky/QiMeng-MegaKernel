@@ -1,185 +1,138 @@
+#pragma once
+
+#include "include/gemv/bulk_gemv.cuh"
 #include "instruction_list.cuh"
-#include "utils.cuh"
 
-using namespace kittens;
-using namespace megakernel;
+// ============================================================================
+// rms_upgate_gemv_silu.cu: Hopper RMSNorm + 3-stage Up/Gate bulk
+// GEMV + BF16-boundary SiLU multiply for Llama-3.2-1B with per-bucket publish.
+// ============================================================================
 
-using globals = llama_1b_globals;
-using config = default_config;
+namespace llama1b {
 
-template <typename Config, typename Globals> struct rms_upgate_silu {
-    static constexpr int opcode = OPCODE_RMS_UPGATE_SILU;
-    static constexpr int prev_opcode = OPCODE_O_PROJ_RESIDUAL;
-    static constexpr int EXPECTED_ARRIVAL_COUNT =
-        Globals::hidden_dim / Globals::matvec_block_size;
+template <class Config, class Step>
+struct RmsUpGateOp {
+    static constexpr int opcode = UpGate;
+    static constexpr bool publishes_barrier = false;
 
-    // Python serialize: [opcode, layer_idx, tile_M_idx, len(tile_N_block_idxs), block0, block1, ...]
-    struct parsed_instruction {
-        int layer_idx, num_blocks, iters;
-        int *block_idxs;
-        __device__ inline parsed_instruction(
-            typename Config::instruction_t &instruction) {
-            layer_idx = instruction[1];
-            num_blocks = instruction[3];
-            iters = 2 * num_blocks;
-            block_idxs = instruction + 4;
-        }
-        __device__ inline parsed_instruction(megakernel::state<Config> &s)
-            : parsed_instruction(s.instruction()) {}
+    static constexpr int kStages = 3;
+    static constexpr int kStageBytes = kTile * kHidden * sizeof(bf16);  // 64 KiB
+
+    struct alignas(128) scratchpad {
+        alignas(128) unsigned char stages[kStages * kStageBytes];
+        alignas(16) bf16 act_bf16[kHidden];
+        alignas(16) float rms_partials[Config::NUM_WARPS];
+        qimeng_megakernel::hopper::gemv::BulkTiles<kStageBytes, kStages> buf;
     };
 
-    struct pipeline_specifics {
-        static __device__ inline void gmem_wait(const Globals &g,
-                                                megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            megakernel::mk_barrier_wait(
-                (volatile int32_t *)&g.Bar[{inst.layer_idx,
-                                             BARRIER_ROW(prev_opcode), 0}],
-                EXPECTED_ARRIVAL_COUNT);
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+        using qimeng_megakernel::hopper::gemv::BulkTiles;
+        using qimeng_megakernel::hopper::gemv::dot_bf16_smem;
+        using qimeng_megakernel::hopper::gemv::load_vec_bf16_smem;
+        using qimeng_megakernel::hopper::gemv::rmsnorm_inplace_smem;
+
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
+
+        // Slot 1: Parse & bounds validation.
+        // [opcode, layer_idx, tile_M_idx, num_blocks, block0, block1, ...]
+        const int layer = ins[1];
+        const int count = ins[3];
+        if (unsigned(layer) >= unsigned(kLayers) || ins[2] != 0 ||
+            count < 0 || count > kInstructionWidth - 4) {
+            asm volatile("trap;");
         }
 
-        static __device__ inline void
-        load_iter(megakernel::state<Config> &s, const globals &g, parsed_instruction &inst,
-                  int iter, int col_idx, kittens::st_bf<16, 512> &weight_chunk,
-                  kittens::semaphore &sem) {
-            auto block_idx = inst.block_idxs[iter / 2];
-            if (iter % 2 == 0) {
-                kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                    weight_chunk, g.up_weights,
-                    {inst.layer_idx, block_idx, col_idx}, sem);
-            } else {
-                kittens::tma::load_async<dim::ROW, cache_policy::EVICT_FIRST>(
-                    weight_chunk, g.gate_weights,
-                    {inst.layer_idx, block_idx, col_idx}, sem);
+        const size_t layer_off = size_t(layer) * kIntermediate * kHidden;
+        const bf16 *up_base = g.args.up_weights.raw_ptr + layer_off;
+        const bf16 *gate_base = g.args.gate_weights.raw_ptr + layer_off;
+
+        auto load_block = [&](int stage, const bf16 *base, int block) {
+            if (unsigned(block) >= unsigned(kIntermediate / kTile)) {
+                asm volatile("trap;");
+            }
+            sp.buf.load(sp.stages, stage, base + size_t(block) * kTile * kHidden,
+                        kTile * kHidden);
+        };
+
+        // Slot 2: Pre-wait weight (up[0] + gate[0]) / norm preload + upstream OProj wait.
+        sp.buf.init_leader();
+        if (count > 0) {
+            load_block(0, up_base, ins[4]);
+            load_block(1, gate_base, ins[4]);
+        }
+        load_vec_bf16_smem<kHidden, Config::NUM_THREADS>(
+            sp.act_bf16, g.args.mlp_norm_weights.raw_ptr + size_t(layer) * kHidden);
+        megakernel::await_count(
+            g.counter(layer, BARRIER_ROW(OProj), 0), kHidden / kTile);
+
+        // Slot 3: Pre-Fusion (cooperative in-place RMSNorm in SMEM).
+        rmsnorm_inplace_smem<kHidden, Config::NUM_THREADS>(
+            sp.act_bf16, g.args.hidden_states.raw_ptr, sp.rms_partials, g.args.rms_norm_eps);
+
+        // Slot 4 & 5: Zero-division 3-stage Up/Gate bulk GEMV + BF16-boundary SiLU.
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+
+        int st = 0;
+        int ph = 0;
+        int pf_st = 2;
+        auto advance = [](int &s, int &p) {
+            if (++s == kStages) {
+                s = 0;
+                p ^= 1;
+            }
+        };
+        auto advance_st = [](int &s) {
+            if (++s == kStages) {
+                s = 0;
+            }
+        };
+
+        for (int b = 0; b < count; ++b) {
+            const int block = ins[4 + b];
+
+            if (b + 1 < count) {
+                load_block(pf_st, up_base, ins[4 + b + 1]);
+                advance_st(pf_st);
+            }
+            sp.buf.wait(st, ph);
+            const bf16 *up_w = BulkTiles<kStageBytes, kStages>::stage_ptr(sp.stages, st);
+            const float up_val = dot_bf16_smem<kHidden>(
+                sp.act_bf16, up_w + size_t(warp) * kHidden);
+            advance(st, ph);
+            __syncthreads();
+
+            if (b + 1 < count) {
+                load_block(pf_st, gate_base, ins[4 + b + 1]);
+                advance_st(pf_st);
+            }
+            sp.buf.wait(st, ph);
+            const bf16 *gate_w = BulkTiles<kStageBytes, kStages>::stage_ptr(sp.stages, st);
+            const float gate_val = dot_bf16_smem<kHidden>(
+                sp.act_bf16, gate_w + size_t(warp) * kHidden);
+            advance(st, ph);
+            if (lane == 0) {
+                const float up_bf = __bfloat162float(__float2bfloat16_rn(up_val));
+                const float gate_bf = __bfloat162float(__float2bfloat16_rn(gate_val));
+                const float silu_bf = __bfloat162float(
+                    __float2bfloat16_rn(gate_bf / (1.0f + __expf(-gate_bf))));
+                g.args.silu_out.raw_ptr[block * kTile + warp] = __float2bfloat16_rn(silu_bf * up_bf);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                megakernel::publish_count_lane(
+                    g.counter(layer, BARRIER_ROW(opcode), block / kUpGateBucketTiles), 1);
             }
         }
 
-        static __device__ inline void store(megakernel::state<Config> &s, const Globals &g,
-                                            parsed_instruction &inst,
-                                            int output_idx, int output_stage) {
-            if (output_idx % 2 == 0) {
-                return;
-            }
-
-            auto true_output_idx = output_idx / 2;
-
-            // The matvec pipeline reserves three output stages.
-            auto prev_output_idx = (output_idx - 1);
-            auto prev_output_stage = prev_output_idx % 3;
-
-            int block_idx = inst.block_idxs[true_output_idx];
-
-            uint8_t *output_scratch_start =
-                pipeline::get_output_start(s, output_stage);
-            uint8_t *prev_output_scratch_start =
-                pipeline::get_output_start(s, prev_output_stage);
-
-            kittens::sv_bf<16> &out_smem =
-                *reinterpret_cast<kittens::sv_bf<16> *>(output_scratch_start);
-
-            kittens::rv_fl<16> up_out, gate_out, gate_scratch;
-            kittens::rv_bf<16> rounded_bf;
-
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(
-                prev_output_scratch_start, up_out);
-            matvec_reduce<Config, kittens::sv_fl<16>, kittens::rv_fl<16>,
-                          pipeline::SCRATCH_BYTES_PER_WARP>(
-                output_scratch_start, gate_out);
-
-            // Match the fused PyTorch reference, Python VM (PyVM), and official
-            // framework reference dtype boundaries. Each BF16 linear returns
-            // BF16 before SiLU or the gated product consumes it; the fused
-            // native matvec otherwise leaves both reductions in FP32.
-            kittens::warp::copy(rounded_bf, up_out);
-            kittens::warp::copy(up_out, rounded_bf);
-            kittens::warp::copy(rounded_bf, gate_out);
-            kittens::warp::copy(gate_out, rounded_bf);
-
-            // neg
-            kittens::warp::mul(gate_scratch, gate_out, -1.f);
-            kittens::warp::exp(gate_scratch, gate_scratch);
-            kittens::warp::add(gate_scratch, gate_scratch, 1.f);
-            kittens::warp::div(gate_out, gate_out, gate_scratch);
-
-            // torch.nn.functional.silu(BF16) returns BF16.  Narrow the SiLU
-            // result before multiplying it by the already-rounded up branch.
-            kittens::warp::copy(rounded_bf, gate_out);
-            kittens::warp::copy(gate_out, rounded_bf);
-
-            // gating
-            kittens::warp::mul(gate_out, up_out, gate_out);
-
-            kittens::warp::sync();
-
-            // out_smem is sv_bf<16>, so this is the final BF16 product round.
-            kittens::warp::store(out_smem, gate_out);
-
-            kittens::warp::sync();
-
-            if (kittens::laneid() == 0) {
-                kittens::tma::store_async<cache_policy::EVICT_LAST>(g.silu_out, out_smem,
-                                                           {block_idx});
-                kittens::tma::store_async_wait();
-
-                // Complete async-proxy writes and publish them to the generic
-                // loads issued after the consumer's acquire barrier wait.
-                asm volatile("fence.proxy.async.global;" ::: "memory");
-
-                parsed_instruction inst{s};
-                // Publish this output to its split-K dependency bucket.
-                atomicAdd(&g.Bar[{inst.layer_idx, BARRIER_ROW(opcode),
-                                  block_idx /
-                                      LLAMA_1B_UPGATE_BLOCKS_PER_SIGNAL_BUCKET}],
-                          1);
-
-            }
-
-            kittens::warp::sync();
+        // Slot 6: Mandatory mbarrier invalidation on all exit paths.
+        if (threadIdx.x == 0) {
+            sp.buf.inval_leader();
         }
-    };
-
-    using pipeline =
-        rms_matvec_pipeline<Config, Globals, parsed_instruction,
-                            pipeline_specifics, &Globals::hidden_states,
-                            &Globals::mlp_norm_weights>;
-    static_assert(pipeline::OUTPUT_PIPELINE_STAGES == 3);
-
-    struct controller {
-        static __device__ int
-        release_lid(const Globals &g,
-                    typename Config::instruction_t &instruction, int &query) {
-            return pipeline::release_lid(g, instruction, query);
-        }
-        static __device__ int init_semaphores(const Globals &g,
-                                              megakernel::state<Config> &s) {
-            return pipeline::init_semaphores(s);
-        }
-    };
-
-    struct loader {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            parsed_instruction inst{s};
-            pipeline::loader_loop(s, g, inst.layer_idx);
-        }
-    };
-
-    struct launcher {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::launcher_loop(s, g);
-        }
-    };
-
-    struct consumer {
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::consumer_loop(s, g);
-        }
-    };
-
-    struct storer {
-
-        static __device__ void run(const Globals &g, megakernel::state<Config> &s) {
-            pipeline::storer_loop<2>(s, g);
-        }
-    };
+        __syncthreads();
+        return 0;
+    }
 };
+
+}  // namespace llama1b

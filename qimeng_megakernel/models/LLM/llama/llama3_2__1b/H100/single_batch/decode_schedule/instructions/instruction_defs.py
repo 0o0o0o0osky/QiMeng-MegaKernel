@@ -1,24 +1,16 @@
 from qimeng_megakernel.models.instruction import Instruction
 from dataclasses import dataclass
 
-# Granularity constants: single source of truth for instruction_defs and scheduler arithmetic.
+# Granularity constants shared by instruction_defs and scheduler arithmetic.
 TILE_M_GRANULARITY = 1
 TILE_N_GRANULARITY = 16
-SPLIT_K_GRANULARITY = 2048
+# Each UpGate barrier slot publishes one contiguous span of silu_out.
+# Keep the bucket size in sync with decode_kernel/globals.cuh.
+UPGATE_SIGNAL_BUCKET_SIZE = 2048
+UPGATE_BLOCKS_PER_SIGNAL_BUCKET = UPGATE_SIGNAL_BUCKET_SIZE // TILE_N_GRANULARITY
+assert UPGATE_SIGNAL_BUCKET_SIZE % TILE_N_GRANULARITY == 0
 
-# UPGATE -> DOWNPROJ dependency granularity.  downproj split-K instruction b
-# reads exactly silu_out[b*SPLIT_K_GRANULARITY : (b+1)*SPLIT_K_GRANULARITY],
-# produced by exactly the upgate output blocks in
-# [b*UPGATE_BLOCKS_PER_SIGNAL_BUCKET, (b+1)*UPGATE_BLOCKS_PER_SIGNAL_BUCKET).
-# So the edge is UPGATE_SIGNAL_BUCKETS independent buckets, not one device-wide
-# barrier.  Must stay in lockstep with decode_kernel/globals.cuh -- see the
-# numbered list there.
-UPGATE_BLOCKS_PER_SIGNAL_BUCKET = SPLIT_K_GRANULARITY // TILE_N_GRANULARITY  # 128
-assert SPLIT_K_GRANULARITY % TILE_N_GRANULARITY == 0, (
-    "a upgate output block must not straddle two buckets"
-)
-
-# Python mirror of decode_kernel/instruction_list.cuh::BARRIER_ROW.  Only the
+# Opcode-to-barrier-row mapping matching decode_kernel/instruction_list.cuh::BARRIER_ROW. Only the
 # seven opcodes in this instruction layout may be mapped; keeping the bounds here
 # prevents an invalid opcode from silently indexing an unrelated barrier row.
 FIRST_OPCODE = 1
@@ -137,21 +129,14 @@ class RMS_UpGateProj_GEMV_SiLU(Instruction):
 
 @dataclass
 class DownProj_GEMV_Residual(Instruction):
-    """
-    DownProj split-K GEMV with an in-place BF16 residual update.
+    """One output tile, an FP32 Full-K dot product, and one BF16 residual write."""
 
-    Every split writes its
-    contribution directly to hidden_states and opcode 6 publishes the total
-    number of completed output tiles in barrier slot 0.
-    """
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
     tile_N_end_idx: int
-    split_K_idx: int
     tile_M_granularity: int = TILE_M_GRANULARITY
     tile_N_granularity: int = TILE_N_GRANULARITY
-    split_K_granularity: int = SPLIT_K_GRANULARITY
 
     @classmethod
     def opcode(cls) -> int:

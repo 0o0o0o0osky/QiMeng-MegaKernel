@@ -1,5 +1,20 @@
 """Llama 3.2 3B model config (H100 single-batch)."""
 
+# SplitKV dispatch policy shared by the H100 PyVM and native kernel build.
+# Cutovers correspond to inclusive KV lengths 95, 255, and 383
+# (KV lengths 96, 256, and 384 start new regimes).
+SPLITKV_CUTOVERS = (95, 255, 383)
+SPLITKV_PARTIALS = (1, 12, 8, 12)
+MAX_PARTIALS = max(SPLITKV_PARTIALS)
+
+
+def select_num_partials(kv_len: int) -> int:
+    """Select the number of partials from the inclusive KV length."""
+    for limit, parts in zip(SPLITKV_CUTOVERS, SPLITKV_PARTIALS):
+        if kv_len <= limit:
+            return parts
+    return SPLITKV_PARTIALS[-1]
+
 
 H100_SM_COUNT = 132
 ATTENTION_INTERMEDIATE_ALIGNMENT = 16
@@ -108,3 +123,12 @@ class LlamaConfig:
             "attn_kv_block_size": cls.attn_kv_block_size,
             "attn_reduction_size": cls.attn_reduction_size,
         }
+
+
+if __name__ == "__main__":
+    flags = [
+        f"-DLLAMA_3B_SPLITKV_KV_{i}={limit} -DLLAMA_3B_SPLITKV_P_{i}={parts}"
+        for i, (limit, parts) in enumerate(zip(SPLITKV_CUTOVERS, SPLITKV_PARTIALS))
+    ]
+    flags.append(f"-DLLAMA_3B_MAX_PARTIALS={MAX_PARTIALS}")
+    print(" ".join(flags))

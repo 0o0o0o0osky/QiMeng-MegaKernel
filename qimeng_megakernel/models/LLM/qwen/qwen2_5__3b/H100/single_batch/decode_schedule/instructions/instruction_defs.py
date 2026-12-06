@@ -1,29 +1,21 @@
-"""Instruction defs for Qwen2.5 3B decode. Copy from LLaMA 3B; attention per-Q-head; downproj 6 segments (5*2048+768)."""
+"""Instruction definitions for Qwen2.5 3B H100 single-batch decode."""
 from qimeng_megakernel.models.instruction import Instruction
 from dataclasses import dataclass
 
-# Granularity constants: single source of truth for instruction_defs and scheduler arithmetic.
+from ..model_config import Qwen2Config
+
+# Granularity constants shared by instruction_defs and scheduler arithmetic.
 TILE_M_GRANULARITY = 1
 TILE_N_GRANULARITY = 16
-# DownProj split-K: five full 2048-wide segments plus the 768 tail.
-# UpGate publishes each matching input bucket independently, so DownProj can
-# start a segment as soon as that segment (rather than all 11008 values) is ready.
-NUM_DOWNPROJ_SPLIT_K = 6
-SPLIT_K_GRANULARITY = 2048
-DOWNPROJ_SPLIT_K_STARTS = tuple(
-    split_k_idx * SPLIT_K_GRANULARITY
-    for split_k_idx in range(NUM_DOWNPROJ_SPLIT_K)
+# UpGate publishes five 2048-wide buckets and one 768-wide tail.
+UPGATE_BUCKET_WIDTH = 2048
+UPGATE_BLOCKS_PER_SIGNAL_BUCKET = tuple(
+    min(UPGATE_BUCKET_WIDTH, Qwen2Config.intermediate_size - start) // TILE_N_GRANULARITY
+    for start in range(0, Qwen2Config.intermediate_size, UPGATE_BUCKET_WIDTH)
 )
-DOWNPROJ_SPLIT_K_SIZES = (2048, 2048, 2048, 2048, 2048, 768)
-UPGATE_BLOCKS_PER_SIGNAL_BUCKET = (128, 128, 128, 128, 128, 48)
-DOWNPROJ_BARRIER_COUNT = 128 * NUM_DOWNPROJ_SPLIT_K
+EXPECTED_DOWNPROJ_ARRIVALS = Qwen2Config.hidden_size // TILE_N_GRANULARITY
 
-assert len(DOWNPROJ_SPLIT_K_STARTS) == len(DOWNPROJ_SPLIT_K_SIZES)
-assert len(DOWNPROJ_SPLIT_K_SIZES) == len(UPGATE_BLOCKS_PER_SIGNAL_BUCKET)
-assert sum(DOWNPROJ_SPLIT_K_SIZES) == 11008
-assert sum(UPGATE_BLOCKS_PER_SIGNAL_BUCKET) == 11008 // TILE_N_GRANULARITY
-
-# Python mirror of decode_kernel/instruction_list.cuh::BARRIER_ROW.  Only the
+# Opcode-to-barrier-row mapping matching decode_kernel/instruction_list.cuh::BARRIER_ROW. Only the
 # seven opcodes in this instruction layout may be mapped; keeping the bounds here
 # prevents an invalid opcode from silently indexing an unrelated barrier row.
 FIRST_OPCODE = 1
@@ -66,10 +58,10 @@ class RMS_QKVProj_GEMV_RoPE(Instruction):
 @dataclass
 class DecodeAttentionSplitKV(Instruction):
     """
-    decode attention, use split-kv strategy (per-Q-head, same instruction layout as LLaMA 3B).
+    Process one KV slice for all query heads mapped to a KV head.
     """
     layer_idx: int
-    attention_head_idx: int  # Q head index 0..num_attention_heads-1
+    kv_head_idx: int
     num_partials: int
     partial_idx: int
 
@@ -144,17 +136,10 @@ class RMS_UpGateProj_GEMV_SiLU(Instruction):
 
 @dataclass
 class DownProj_GEMV_Residual(Instruction):
-    """
-    down proj gemv residual (split-K over intermediate dim: 6 segments 5*2048+768).
-    """
+    """One output tile across the full intermediate dimension."""
+
     layer_idx: int
-    tile_M_idx: int
-    tile_N_start_idx: int
-    tile_N_end_idx: int
-    split_K_idx: int
-    tile_M_granularity: int = TILE_M_GRANULARITY
-    tile_N_granularity: int = TILE_N_GRANULARITY
-    split_K_granularity: int = SPLIT_K_GRANULARITY
+    tile_N_idx: int
 
     @classmethod
     def opcode(cls) -> int:

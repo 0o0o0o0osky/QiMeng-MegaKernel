@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
 from ...single_batch.decode_schedule.globs import Globals as _BaseGlobals
+from .packed_weights import PROJECTION_WEIGHTS, CapturedPacks, packed_weight
 
 BATCH_CAPACITY = 16
 MAX_BATCH_SIZE = BATCH_CAPACITY
@@ -18,6 +19,7 @@ NUM_KV_HEADS = 8
 HEAD_DIM = 64
 VOCAB_SIZE = 128256
 MK_BARRIER_SHAPE = (NUM_LAYERS, 10, 48)
+MK_BANKED_BARRIER_SHAPE = (2, NUM_LAYERS, 10, 48)
 
 
 @dataclass
@@ -47,11 +49,30 @@ class Globals(_BaseGlobals):
     lm_head_rms_out_backing: torch.Tensor | None = None
     k_cache_decode: torch.Tensor | None = None
     v_cache_decode: torch.Tensor | None = None
+    # Two 256 KiB regions: packed RMS / split-KV records, then packed attention / SiLU.
     down_partials: torch.Tensor | None = None
     mk_barriers: torch.Tensor | None = None
+    decode_state: torch.Tensor | None = None  # int32 [pos_id, parity, auto_advance]
+
+    # Keep Globals alive for every graph captured with it. Graphs hold raw
+    # pointers, so each capture pins its exact pack and any pending ready event
+    # even if another request repacks the same checkpoint after a mutation.
+    _captured_packs: CapturedPacks = field(default_factory=set, init=False, repr=False)
+
+    def packed_weight(self, name: str, stream: torch.cuda.Stream) -> torch.Tensor:
+        weight = getattr(self, name)
+        if weight is None or weight.device != stream.device or not weight.is_contiguous():
+            raise ValueError(f"Globals.{name} must be contiguous and on {stream.device}")
+        if weight.dtype != torch.bfloat16:
+            raise ValueError(f"Globals.{name} must be bfloat16")
+        return packed_weight(weight, stream, self._captured_packs)
+
+    def prepare_projection_weights(self, stream: torch.cuda.Stream) -> dict[str, torch.Tensor]:
+        """Warm all MK weights before capture. Inference tensors are immutable checkpoints."""
+        return {name: self.packed_weight(name, stream) for name in PROJECTION_WEIGHTS}
 
     def validate_padded_storage(self) -> None:
-        """Fail closed unless logical tensors alias contiguous B16 backings."""
+        """Validate that logical tensors alias contiguous B16 backings."""
         batch_size = int(self.logical_batch_size)
         if not 2 <= batch_size <= MAX_BATCH_SIZE:
             raise ValueError(
@@ -137,8 +158,13 @@ class Globals(_BaseGlobals):
                 raise ValueError(f"{name} must have shape {expected_kv_shape}")
             if cache.dtype != self.k_cache.dtype or not cache.is_contiguous():
                 raise ValueError(f"{name} must be contiguous and match KV dtype")
-        if self.mk_barriers is None or self.mk_barriers.shape != MK_BARRIER_SHAPE:
-            raise ValueError(f"mk_barriers must have shape {MK_BARRIER_SHAPE}")
+        if self.mk_barriers is None or self.mk_barriers.shape not in (
+            MK_BARRIER_SHAPE,
+            MK_BANKED_BARRIER_SHAPE,
+        ):
+            raise ValueError(
+                f"mk_barriers must have shape {MK_BARRIER_SHAPE} or {MK_BANKED_BARRIER_SHAPE}"
+            )
         if (
             self.mk_barriers.dtype != torch.int32
             or not self.mk_barriers.is_contiguous()

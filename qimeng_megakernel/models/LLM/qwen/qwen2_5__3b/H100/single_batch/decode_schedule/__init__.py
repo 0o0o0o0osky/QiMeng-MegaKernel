@@ -8,6 +8,10 @@ from .model_config import Qwen2Config
 
 ModelConfig = Qwen2Config
 
+# The shared decode loop delegates both scheduling and barrier lifecycle to
+# this route. The prebuilt VM still fetches its static instruction table.
+STATIC_MEGAKERNEL = True
+
 __all__ = [
     "Globals",
     "ModelConfig",
@@ -19,6 +23,7 @@ __all__ = [
     "scheduler",
     "python_vm",
     "mk_kernel",
+    "call_mk_greedy",
 ]
 
 
@@ -37,4 +42,6 @@ def __getattr__(name: str):
         return importlib.import_module(".instructions.python_vm", __name__)
     if name == "mk_kernel":
         return importlib.import_module(".mk_kernel", __name__)
+    if name == "call_mk_greedy":
+        return importlib.import_module(".mk_kernel", __name__).call_mk_greedy
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

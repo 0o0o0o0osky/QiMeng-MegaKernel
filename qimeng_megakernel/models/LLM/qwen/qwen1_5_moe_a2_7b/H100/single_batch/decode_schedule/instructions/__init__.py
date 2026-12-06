@@ -1,13 +1,11 @@
-"""Instruction-based decode for Qwen1.5-MoE-A2.7B @ H100.
+"""Instruction-based decode for Qwen1.5-MoE-A2.7B on H100.
 
-- `instruction_defs`: the 12 emitted opcodes (1-4, 7, 8-14).  Opcodes 5 / 6 are unused
+- `instruction_defs`: the 12 emitted opcodes (1-4, 7, 8-14). Opcodes 5 / 6 are unused
   (this model has no dense MLP).
 - `scheduler`: emits the per-layer instruction stream in topological order, assigns it
-  round-robin to 132 SMs, and serializes it into `globs.instructions`.  Also carries the
-  barrier model (`barrier_signals_of` / `barrier_waits_of`) that L4 implements against.
+  round-robin across 132 SMs, serializes it into `globs.instructions`, and defines the
+  barrier model (`barrier_signals_of` / `barrier_waits_of`).
 - `python_vm`: the PyVM handlers, imported lazily by callers that execute them.
-
-The exported instruction definitions, scheduler and barrier model define the L4 interface.
 """
 
 import importlib
