@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "QiMeng-MegaKernel"
 version = "0.0.1"
 readme = "README.md"
-description = "Generated MegaKernel implementations and evaluation code for QiMeng-MegaKernel."
+description = "Automated CUDA MegaKernel inference runtime and hierarchical verification"
 requires-python = ">=3.10"
 dependencies = [
     "torch",
@@ -26,23 +26,8 @@ dev = [
     "pyright",
     "pytest",
 ]
-profiling = [
-    "matplotlib",
-    "tabulate",
-    "tqdm",
-]
-sm-profiling = [
-    "plotly",
-]
-multigpu = [
-    "cuda-python>=12.4",
-    "mpi4py",
-]
 vla = [
     "h5py",
-]
-api = [
-    "openai",
 ]
 
 [tool.setuptools]
@@ -52,10 +37,12 @@ include-package-data = true
 include = ["qimeng_megakernel*"]
 
 [tool.setuptools.package-data]
-# Registry data is required by the Python runtime. Native CUDA builds still
-# require a source checkout with the ThunderKittens submodule.
+# Registry metadata is required by the Python runtime (exclude gitignored
+# registry.local.json). Native CUDA builds require a source checkout.
 qimeng_megakernel = [
-    "models/LLM/*.json",
+    "models/LLM/registry.json",
+    "include/**/*.cuh",
+    "skeletons/*.cuh",
 ]
 
 [tool.pytest.ini_options]

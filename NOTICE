@@ -1,5 +1,5 @@
 QiMeng-MegaKernel
-Copyright (c) 2026 The AutoMegakernel Authors
+Copyright (c) 2026 The QiMeng-MegaKernel Authors
 
 This repository contains code derived from, or substantial portions of, the
 following third-party projects. Their copyright and license notices apply to
@@ -15,15 +15,6 @@ Portions of the per-model virtual-machine runtimes and kernels (including,
 without limitation, files under qimeng_megakernel/models/**/decode_kernel/ and
 qimeng_megakernel/models/**/kernel/include/) are derived from the Megakernels
 project.
-
---------------------------------------------------------------------------------
-
-ThunderKittens
-Copyright (c) 2024-2026 HazyResearch
-Licensed under the MIT License.
-
-Included as a git submodule at qimeng_megakernel/third_party/ThunderKittens and
-used as the CUDA tile-programming library underlying the Hopper kernels.
 
 --------------------------------------------------------------------------------
 
