@@ -1,4 +1,4 @@
-"""Build canonical Qwen2.5 A100 decode globals from an HF prefill."""
+"""Build Qwen2.5 A100 decode globals from an HF prefill."""
 from __future__ import annotations
 
 import torch
@@ -42,7 +42,7 @@ def preprocess_decode(
     for_mk=False,
     **_kwargs,
 ) -> Globals:
-    """Create the single canonical A100 layout consumed by PyVM and CUDA."""
+    """Create the A100 decode layout consumed by PyVM and CUDA."""
     del for_mk
     seq_len_hint = int(prefill.kv_seq_len_before.max().item())
     target_seq_len = None

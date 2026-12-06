@@ -1,7 +1,24 @@
-"""Instruction layout for Qwen1.5-MoE A100 single-batch decode.
+"""Instruction definitions for Qwen1.5-MoE-A2.7B A100 single-batch decode.
 
-Dataclass field order is the serialized 32-int instruction format read by the CUDA kernel.
-Opcodes 1-4 and 7 own attention/LM-head; opcodes 8-14 own the MoE route.
+Opcode map (rows in `barriers[layer, row, slot]` are always `opcode - 1`):
+
+    1  RMS_QKVProj_GEMV_RoPE     7  RMS_LMHead_GEMV         11 SharedExpert_DownProj
+    2  DecodeAttentionSplitKV    8  Router_GEMV             12 RoutedExpert_UpGate_SiLU
+    3  DecodeAttentionReduction  9  Router_SoftmaxTopK      13 RoutedExpert_DownProj
+    4  OProj_GEMV_Residual      10  SharedExpert_UpGate_SiLU 14 MoE_Combine_Commit
+
+Opcodes 5 / 6 (dense MLP) are unused for this model.
+
+Opcode 14 schedules the shared/routed combine one hidden tile per instruction.
+Opcode 8 publishes ``normed_hidden_states`` once per layer for opcodes 10, 12,
+and 14 while all router logits remain independently schedulable.
+
+Field-order invariant
+--------------------
+Dataclass field order == the order `Instruction.serialize()` emits ints ==
+`globs.instructions[sm, q, k]` column order == the order the megakernel reads
+`inst.field_at(k)`. Word 0 is always the opcode; the dataclasses below define
+the 32-int instruction layouts.
 """
 
 from dataclasses import dataclass
@@ -10,20 +27,35 @@ from qimeng_megakernel.models.instruction import Instruction
 
 from ..model_config import QwenMoeConfig
 
-TILE_M_GRANULARITY = QwenMoeConfig.tile_m_granularity
-TILE_N_GRANULARITY = QwenMoeConfig.tile_n_granularity
-NUM_DOWNPROJ_SPLIT_K_SHARED = QwenMoeConfig.num_downproj_split_k_shared
-SPLIT_K_GRANULARITY_SHARED = QwenMoeConfig.split_k_granularity_shared
-MOE_INTERMEDIATE_SIZE = QwenMoeConfig.moe_intermediate_size
+# Granularity constants imported from `model_config.QwenMoeConfig`.
+# They are re-exported here because dataclass field defaults are bound at class creation.
+TILE_M_GRANULARITY = QwenMoeConfig.tile_m_granularity  # 1
+TILE_N_GRANULARITY = QwenMoeConfig.tile_n_granularity  # 16
+NUM_DOWNPROJ_SPLIT_K_SHARED = QwenMoeConfig.num_downproj_split_k_shared  # 4
+SPLIT_K_GRANULARITY_SHARED = QwenMoeConfig.split_k_granularity_shared  # 1408
+MOE_INTERMEDIATE_SIZE = QwenMoeConfig.moe_intermediate_size  # 1408
+# Router GEMV addresses experts one at a time -> its tile_N unit is "one expert".
 ROUTER_TILE_N_GRANULARITY = 1
 
 
-# -------- MoE opcodes 8-14 (defined first so 1,7 can reference 14) --------
+# ---------------------------------------------------------------------------------
+# MoE opcodes 8-14 (declared first so opcodes 1 and 7 can reference opcode 14)
+# ---------------------------------------------------------------------------------
 
 
 @dataclass
 class Router_GEMV(Instruction):
-    """RMSNorm + router logits for a contiguous physical-expert range."""
+    """RMSNorm(hidden) + router logits for experts [tile_N_start_idx, tile_N_end_idx).
+
+    `tile_N_*` counts **experts**, hence `tile_N_granularity = 1`.
+
+    Signals `barriers[L, 7, 0] += (end - start)` (one per expert logit written).
+
+    If `write_normed_hidden == 1` (exactly one instruction per layer, the one with
+    `tile_N_start_idx == 0`), it ALSO stores its RMSNorm result to
+    `normed_hidden_states` and then signals `barriers[L, 7, 1] += 1`.
+    """
+
     layer_idx: int
     tile_N_start_idx: int
     tile_N_end_idx: int
@@ -41,7 +73,13 @@ class Router_GEMV(Instruction):
 
 @dataclass
 class Router_SoftmaxTopK(Instruction):
-    """After all Router_GEMV (op8) complete: softmax(router_logits_buf) → topk(4) → expert_indices/weights."""
+    """softmax(router_logits_buf) -> top-4 -> expert_indices / expert_weights.
+
+    `norm_topk_prob = False` for this model, so the top-k weights are NOT renormalised.
+    `expert_indices[slot]` holds the *physical* expert id; every downstream instruction
+    addresses experts by **top-k slot** (0..3) and dereferences the physical id on device.
+    """
+
     layer_idx: int
 
     @classmethod
@@ -55,12 +93,15 @@ class Router_SoftmaxTopK(Instruction):
 
 @dataclass
 class SharedExpert_UpGate_SiLU(Instruction):
-    """Shared gate/up GEMV + SiLU using opcode 8's normalized hidden state."""
+    """Shared expert gate/up GEMV + SiLU over shared intermediate blocks [start, end).
+
+    Reads `normed_hidden_states` published by opcode 8.
+    """
+
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
     tile_N_end_idx: int
-    init_shared_out: int = 0
     tile_M_granularity: int = TILE_M_GRANULARITY
     tile_N_granularity: int = TILE_N_GRANULARITY
 
@@ -70,12 +111,21 @@ class SharedExpert_UpGate_SiLU(Instruction):
 
     @classmethod
     def prev_opcode(cls) -> tuple[int, ...]:
+        # Waits on barriers[L, 7, 1] (normed_hidden_states published), which
+        # transitively implies o_proj (opcode 4) is complete because opcode 8 waits on it.
         return (Router_GEMV.opcode(),)
 
 
 @dataclass
 class SharedExpert_DownProj(Instruction):
-    """Shared expert down_proj: intermediate → shared_out. Split-K over 5632."""
+    """Shared expert down_proj: shared_expert_silu_out -> shared_out_partials, split-K over 5632.
+
+    Four `split_K_granularity = 1408` segments cover the 5632 shared intermediate dim.
+
+    Writes the FP32 contribution to `shared_out_partials[split_K_idx]` and signals
+    `barriers[L, 10, t] += 1` for each output tile. Each counter reaches 4.
+    """
+
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
@@ -96,7 +146,14 @@ class SharedExpert_DownProj(Instruction):
 
 @dataclass
 class RoutedExpert_UpGate_SiLU(Instruction):
-    """Routed expert gate+up+SiLU for one expert_idx. Writes per-expert intermediate. Contiguous tiles [start, end)."""
+    """Routed expert gate/up GEMV + SiLU for ONE top-k slot.
+
+    `expert_idx` is the **top-k slot (0..3)**, not the physical expert id; the physical
+    id is `expert_indices[expert_idx]`, dereferenced on device.
+
+    Reads `normed_hidden_states`. Writes `routed_silu_buffer[expert_idx, :]`.
+    """
+
     layer_idx: int
     expert_idx: int
     tile_N_start_idx: int
@@ -115,7 +172,13 @@ class RoutedExpert_UpGate_SiLU(Instruction):
 
 @dataclass
 class RoutedExpert_DownProj(Instruction):
-    """Pure routed down-projection into the FP32 contribution accumulator."""
+    """Routed expert down_proj GEMV for one top-k slot.
+
+    Writes the scaled FP32 output to `routed_out_partials[expert_idx]` for top-k
+    slot `expert_idx` (0..3), then signals `barriers[L, 12, t] += 1` per output tile.
+    Each counter reaches 4. The combine step is handled separately by opcode 14.
+    """
+
     layer_idx: int
     expert_idx: int
     tile_M_idx: int
@@ -135,7 +198,23 @@ class RoutedExpert_DownProj(Instruction):
 
 @dataclass
 class MoE_Combine_Commit(Instruction):
-    """Combine shared/routed contributions and commit contiguous hidden tiles."""
+    """MoE combine + commit for hidden tiles [tile_N_start_idx, tile_N_end_idx).
+
+    One instruction owns each 16-element hidden tile, for 128 per layer.
+
+    Per tile `t`, the consumer:
+      1. computes `gate = sigmoid(dot(shared_expert_gate_weights[L], normed_hidden_states))`
+         (`shared_expert_gate_weights` has source shape `(L, 1, 2048)`);
+      2. spins until `barriers[L, 10, t] >= 4` (all shared split-K segments landed) and
+         `barriers[L, 12, t] >= 4` (all 4 routed expert slots landed);
+      3. reduces each set of FP32 partials from slot 0 through slot 3, then
+         writes `hidden_states[t] = bf16((hidden_states[t] + routed) + gate * shared)`;
+      4. signals `barriers[L, 13, 0] += 1`.
+
+    Row 13 slot 0 therefore reaches 128 per layer, which is exactly what the next layer's
+    opcode 1 (and the terminal opcode 7) waits for.
+    """
+
     layer_idx: int
     tile_N_start_idx: int
     tile_N_end_idx: int
@@ -147,15 +226,26 @@ class MoE_Combine_Commit(Instruction):
 
     @classmethod
     def prev_opcode(cls) -> tuple[int, ...]:
-        return (SharedExpert_DownProj.opcode(), RoutedExpert_DownProj.opcode())
+        return (
+            SharedExpert_DownProj.opcode(),
+            RoutedExpert_DownProj.opcode(),
+        )
 
 
-# -------- Attention + LM head (1-4, 7); 5,6 unused --------
+# ---------------------------------------------------------------------------------
+# Attention + LM head (opcodes 1-4, 7).  Opcodes 5 / 6 unused (dense MLP).
+# ---------------------------------------------------------------------------------
 
 
 @dataclass
 class RMS_QKVProj_GEMV_RoPE(Instruction):
-    """RMS + QKV GEMV + RoPE; writes q_post_rope, k_cache, v_cache. TILE_N=16."""
+    """RMSNorm + QKV GEMV + RoPE; writes q_post_rope, k_cache, v_cache.
+
+    Signals `barriers[L, 0, head_slot] += 1` per output tile, where
+    `head_slot = global_block_idx // 8` over the 48 head slots
+    (Q: 0..15, K: 16..31, V: 32..47) -- 8 tiles of 16 rows per 128-wide head.
+    """
+
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
@@ -174,7 +264,12 @@ class RMS_QKVProj_GEMV_RoPE(Instruction):
 
 @dataclass
 class DecodeAttentionSplitKV(Instruction):
-    """Decode attention split-KV by KV head."""
+    """Decode attention, split-KV. One instruction per (kv_head, partial).
+
+    MHA: 16 Q heads == 16 KV heads, so the GQA group is 1.
+    With one partial, writes BF16 attention directly and signals OProj.
+    """
+
     layer_idx: int
     kv_head_idx: int
     num_partials: int
@@ -191,11 +286,13 @@ class DecodeAttentionSplitKV(Instruction):
 
 @dataclass
 class DecodeAttentionReduction(Instruction):
+    """LSE-weighted reduction over `num_partials` split-KV partials for one Q head."""
+
     layer_idx: int
     head_start_idx: int
     num_partials: int
     reduction_list: list[int]
-    is_terminal: int = 1  # 1 = True for serialize compatibility
+    is_terminal: int = 1  # 1 = True, kept int for serialize()
     output_partial_idx: int = 0
 
     @classmethod
@@ -209,6 +306,8 @@ class DecodeAttentionReduction(Instruction):
 
 @dataclass
 class OProj_GEMV_Residual(Instruction):
+    """o_proj GEMV with residual add into hidden_states."""
+
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
@@ -226,12 +325,13 @@ class OProj_GEMV_Residual(Instruction):
         return (DecodeAttentionReduction.opcode(),)
 
 
-# Opcodes 5, 6 unused for this model (dense MLP replaced by MoE 8-12)
+# Opcodes 5, 6 are unused for this model (dense MLP replaced by MoE opcodes 8-14).
 
 
 @dataclass
 class RMS_LMHead_GEMV(Instruction):
-    """Final layer: RMSNorm + lm_head GEMV → logits."""
+    """Final RMSNorm + lm_head GEMV -> logits. Emitted once, after the last layer."""
+
     start_output_block_idx: int
     end_output_block_idx: int
     tile_M_granularity: int = TILE_M_GRANULARITY
@@ -246,6 +346,7 @@ class RMS_LMHead_GEMV(Instruction):
         return (MoE_Combine_Commit.opcode(),)
 
 
+#: opcode -> dataclass, for tests / tooling that need to walk the whole table.
 INSTRUCTION_BY_OPCODE = {
     1: RMS_QKVProj_GEMV_RoPE,
     2: DecodeAttentionSplitKV,

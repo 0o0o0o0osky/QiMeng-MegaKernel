@@ -1,183 +1,286 @@
-// Qwen3-0.6B A100 decode MegaKernel entrypoint.
+#include <optional>
 
-#include <cuda_runtime.h>
-#include <cute/tensor.hpp>
+#include <megakernel/common/embed_argmax.cuh>
+#include <megakernel/common/torch_helpers.cuh>
 
-#include "globals.cuh"
 #include "instruction_list.cuh"
-#include "kernel_config.cuh"
 #include "rms_qkv_gemv.cu"
-#include "decode_attention_splitkv.cu"
 #include "decode_attention_reduction.cu"
+#include "decode_attention_splitkv.cu"
 #include "oproj_gemv_residual.cu"
 #include "rms_upgate_gemv_silu.cu"
 #include "down_proj_gemv_residual.cu"
-#include "rms_lm_head.cu"
+#include "rms_lmhead_gemv.cu"
 
-#include "mk.h"
-
-#ifndef NDEBUG
-#include <cstdio>
+#ifndef MK_MODULE_NAME
+#define MK_MODULE_NAME qimeng_qwen3_0_6b_a100_single_batch_kernel
 #endif
 
-using namespace megakernel;
-using namespace cute;
+namespace qwen {
 
-__global__ __launch_bounds__(KernelConfig::NUM_THREADS, 1)
-void mk_kernel(QwenGlobals g) {
-    int sm_id = blockIdx.x;
-    int tid   = threadIdx.x;
+using megakernel::make_view;
+using Config = KernelConfig;
 
-    extern __shared__ uint8_t raw_smem[];
-    SmemLayout& smem = *reinterpret_cast<SmemLayout*>(raw_smem);
+template <bool Greedy>
+struct KernelStep : DecodeStep {
+    static constexpr bool fused_greedy = Greedy;
+    int step;
 
-    int32_t* inst_base = g.instruction_ptr +
-        sm_id * g.num_insts * KernelConfig::INSTRUCTION_WIDTH;
-    auto g_insts_sm = make_tensor(
-        make_gmem_ptr(inst_base),
-        make_shape(g.num_insts, Int<KernelConfig::INSTRUCTION_WIDTH>{}),
-        LayoutRight{}
-    );
+    __device__ KernelStep(const Globals &args, int iteration)
+        : DecodeStep(args), step(iteration) {}
+};
 
-    for (int i = 0; i < g.num_insts; ++i) {
-        if (tid < KernelConfig::INSTRUCTION_WIDTH) {
-            smem.instruction[tid] = g_insts_sm(i, tid);
+template <class Step>
+__device__ __forceinline__ void run_queue(const Step &g, unsigned char *scratch) {
+    // The 143-record production queue on 108 SMs fits in one batch of 144.
+    // All op scratchpads and the cached queue chunk share dynamic SMEM (0 static SMEM).
+    constexpr size_t QUEUE_ALIGN = 128;
+    constexpr int width = KernelConfig::INSTRUCTION_WIDTH;
+    constexpr int batch = KernelConfig::QUEUE_CHUNK;
+    constexpr size_t scratch_bytes = max_scratch_bytes<
+        Config, Step,
+        RmsQkvOp, AttentionSplitKvOp, AttentionReduceOp,
+        OProjOp, RmsUpGateOp, DownProjOp, RmsLmHeadOp>();
+    constexpr size_t QUEUE_OFFSET =
+        ((scratch_bytes + QUEUE_ALIGN - 1) / QUEUE_ALIGN) * QUEUE_ALIGN;
+    constexpr size_t QUEUE_BYTES = size_t(batch) * size_t(width) * sizeof(int);
+    static_assert(QUEUE_OFFSET + QUEUE_BYTES <= size_t(kDynamicSharedBytes),
+                  "op scratchpad + queue chunk exceeds DYNAMIC_SHARED_MEMORY");
+
+    int *local_queue = reinterpret_cast<int *>(scratch + QUEUE_OFFSET);
+
+    int slots = g.instructions.rows();
+    const int *queue = g.instructions.raw_ptr + size_t(blockIdx.x) * slots * width;
+    for (int base = 0; base < slots; base += batch) {
+        const int count = Step::fused_greedy ? slots : min(batch, slots - base);
+        __syncthreads();
+        if (!Step::fused_greedy || g.step == 0) {
+            megakernel::stage_instruction_chunk<width, width, kThreads>(
+                local_queue, queue + size_t(base) * width, count);
         }
         __syncthreads();
-
-        int opcode = smem.instruction[0];
-
-        switch (opcode) {
-            case 0:
-                // Scheduler padding.
-                break;
-            case OPCODE_RMS_QKV_GEMV:
-                rms_qkv_gemv(g, smem);
-                break;
-            case OPCODE_ATTENTION_PARTIAL:
-                decode_attention_splitkv(g, smem);
-                break;
-            case OPCODE_ATTENTION_REDUCTION:
-                decode_attention_reduction(g, smem);
-                break;
-            case OPCODE_O_PROJ_RESIDUAL:
-                oproj_gemv_residual(g, smem);
-                break;
-            case OPCODE_RMS_UPGATE_SILU:
-                rms_upgate_gemv_silu(g, smem);
-                break;
-            case OPCODE_DOWN_PROJ_RESIDUAL:
-                down_proj_gemv_residual(g, smem);
-                break;
-            case OPCODE_RMS_LM_HEAD:
-                rms_lmhead_gemv(g, smem);
-                break;
-            default:
-#ifndef NDEBUG
-                if (tid == 0) {
-                    printf("[mk] unsupported opcode=%d on sm=%d inst=%d\n",
-                           opcode, sm_id, i);
-                }
-#endif
-                __trap();
-                break;
+        for (int i = 0; i < count; ++i) {
+            const int *ins = local_queue + i * width;
+            const int opcode = ins[0];
+            if (opcode == NoOp) {
+                continue;
+            }
+            (void)dispatch_op<
+                Config, Step,
+                RmsQkvOp, AttentionSplitKvOp, AttentionReduceOp,
+                OProjOp, RmsUpGateOp, DownProjOp, RmsLmHeadOp>(
+                opcode, g, ins, scratch);
         }
-        __syncthreads();
+        if constexpr (Step::fused_greedy) break;
     }
 }
 
-void mk(
-    const torch::Tensor& instructions,
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& qkv_raw,
-    const torch::Tensor& q_post_rope,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const torch::Tensor& attn_out,
-    const torch::Tensor& attn_lse_intermediates,
-    const torch::Tensor& attn_out_intermediates,
-    const torch::Tensor& silu_out,
-    const torch::Tensor& logits,
-    const torch::Tensor& attn_norm_weights,
-    const torch::Tensor& qkv_weights,
-    const torch::Tensor& q_norm_weights,
-    const torch::Tensor& k_norm_weights,
-    const torch::Tensor& rope_cos,
-    const torch::Tensor& rope_sin,
-    const torch::Tensor& o_proj_weights,
-    const torch::Tensor& mlp_norm_weights,
-    const torch::Tensor& up_proj_weights,
-    const torch::Tensor& gate_proj_weights,
-    const torch::Tensor& down_proj_weights,
-    const torch::Tensor& lm_head_norm_weights,
-    const torch::Tensor& lm_head_weights,
-    const torch::Tensor& barriers,
-    int pos_id,
-    float attn_scale,
-    float rms_norm_eps
-) {
-    QwenGlobals g{};
+template <bool Greedy>
+__global__ __launch_bounds__(kThreads, 1) void decode(
+        const __grid_constant__ Globals args) {
+    extern __shared__ __align__(128) unsigned char scratch[];
+    const int steps = Greedy ? args.num_steps : 1;
+    for (int step = 0; step < steps; ++step) {
+        const KernelStep<Greedy> g(args, step);
+        if constexpr (Greedy) {
+            if (step == 0 && (steps > g.k_cache.depth() - g.pos_id ||
+                              steps > g.v_cache.depth() - g.pos_id ||
+                              steps > g.rope_cos.rows() - g.pos_id ||
+                              steps > g.rope_sin.rows() - g.pos_id))
+                asm volatile("trap;");
+            if (blockIdx.x == 0) {
+                const int64_t token = g.output_tokens[g.prompt_len + step];
+                megakernel::embed_copy_row<kHidden, kThreads>(
+                    g.hidden_states.raw_ptr, g.embed_tokens, token);
+                megakernel::publish_count(g.step_sync, 1);
+            }
+        }
+        run_queue(g, scratch);
+        if constexpr (Greedy) {
+            // Complete every queue and every opposite-bank clear before advancing.
+            megakernel::publish_count(g.step_sync + 1, 1);
+            if (blockIdx.x == 0) {
+                megakernel::await_count(g.step_sync + 1, (step + 1u) * kSMs);
+                if (threadIdx.x < 32) {
+                    const int token = megakernel::final_argmax_reduce_row<kSMs>(
+                        g.argmax_vals, g.argmax_idxs, 1);
+                    if (threadIdx.x == 0)
+                        g.output_tokens[g.prompt_len + step + 1] = token;
+                }
+            }
+        }
+        if (g.auto_advance && blockIdx.x == 0 && threadIdx.x == 0) {
+            g.decode_state.raw_ptr[0] = g.pos_id + 1;
+            g.decode_state.raw_ptr[1] = g.parity ^ 1;
+        }
+        if constexpr (Greedy) {
+            if (blockIdx.x == 0)
+                megakernel::publish_step_done(g.step_sync + 2, step + 1);
+            megakernel::await_count(g.step_sync + 2, step + 1);
+        }
+    }
+}
 
-    g.instruction_ptr = instructions.data_ptr<int32_t>();
-    g.num_insts       = static_cast<int32_t>(instructions.size(1));
+static void launch_mk(
+        const torch::Tensor &instructions,
+        const torch::Tensor &hidden_states,
+        const torch::Tensor &qkv_raw,
+        const torch::Tensor &q_post_rope,
+        const torch::Tensor &k_cache,
+        const torch::Tensor &v_cache,
+        const torch::Tensor &attn_out,
+        const torch::Tensor &attn_lse_intermediates,
+        const torch::Tensor &attn_out_intermediates,
+        const torch::Tensor &silu_out,
+        const torch::Tensor &logits,
+        const torch::Tensor &attn_norm_weights,
+        const torch::Tensor &q_norm_weights,
+        const torch::Tensor &k_norm_weights,
+        const torch::Tensor &qkv_weights,
+        const torch::Tensor &rope_cos,
+        const torch::Tensor &rope_sin,
+        const torch::Tensor &o_weights,
+        const torch::Tensor &mlp_norm_weights,
+        const torch::Tensor &up_weights,
+        const torch::Tensor &gate_weights,
+        const torch::Tensor &down_weights,
+        const torch::Tensor &lm_head_norm_weights,
+        const torch::Tensor &lm_head_weights,
+        const torch::Tensor &Bar,
+        const torch::Tensor &decode_state,
+        int host_position,
+        float attn_scale,
+        float rms_norm_eps,
+        py::object stream_obj = py::none(),
+        std::optional<torch::Tensor> embed_tokens = {},
+        std::optional<torch::Tensor> output_tokens = {},
+        std::optional<torch::Tensor> argmax_vals = {},
+        std::optional<torch::Tensor> argmax_idxs = {},
+        std::optional<torch::Tensor> step_sync = {},
+        int prompt_len = 0, int num_steps = 0) {
+    TORCH_CHECK(instructions.is_cuda(), "instructions must be a CUDA tensor");
+    const int dev = instructions.get_device();
+    static constexpr int kMaxDevices = 16;
+    TORCH_CHECK(dev >= 0 && dev < kMaxDevices, "CUDA device index out of range");
+    c10::cuda::CUDAGuard device_guard(dev);
 
-    g.pos_id           = static_cast<uint32_t>(pos_id);
-    g.hidden_state_ptr = reinterpret_cast<bfloat16_t*>(hidden_states.data_ptr<torch::BFloat16>());
-    g.qkv_raw_ptr      = reinterpret_cast<bfloat16_t*>(qkv_raw.data_ptr<torch::BFloat16>());
-    g.q_post_rope_ptr  = reinterpret_cast<bfloat16_t*>(q_post_rope.data_ptr<torch::BFloat16>());
-    g.attn_out_ptr     = reinterpret_cast<bfloat16_t*>(attn_out.data_ptr<torch::BFloat16>());
-
-    g.attn_lse_ptr       = attn_lse_intermediates.data_ptr<float>();
-    g.attn_out_inter_ptr = attn_out_intermediates.data_ptr<float>();
-
-    g.silu_out_ptr = reinterpret_cast<bfloat16_t*>(silu_out.data_ptr<torch::BFloat16>());
-
-    g.k_cache_ptr = reinterpret_cast<bfloat16_t*>(k_cache.data_ptr<torch::BFloat16>());
-    g.v_cache_ptr = reinterpret_cast<bfloat16_t*>(v_cache.data_ptr<torch::BFloat16>());
-
-    g.attn_norm_ptr  = reinterpret_cast<bfloat16_t*>(attn_norm_weights.data_ptr<torch::BFloat16>());
-    g.qkv_weight_ptr = reinterpret_cast<bfloat16_t*>(qkv_weights.data_ptr<torch::BFloat16>());
-    // Qwen3: q_norm and k_norm instead of qkv_bias
-    g.q_norm_ptr     = reinterpret_cast<bfloat16_t*>(q_norm_weights.data_ptr<torch::BFloat16>());
-    g.k_norm_ptr     = reinterpret_cast<bfloat16_t*>(k_norm_weights.data_ptr<torch::BFloat16>());
-
-    g.rope_cos_ptr = rope_cos.data_ptr<float>();
-    g.rope_sin_ptr = rope_sin.data_ptr<float>();
-    g.max_seq_len  = static_cast<int32_t>(k_cache.size(2));
-
-    g.o_weight_ptr    = reinterpret_cast<bfloat16_t*>(o_proj_weights.data_ptr<torch::BFloat16>());
-    g.mlp_norm_ptr    = reinterpret_cast<bfloat16_t*>(mlp_norm_weights.data_ptr<torch::BFloat16>());
-    g.up_weight_ptr   = reinterpret_cast<bfloat16_t*>(up_proj_weights.data_ptr<torch::BFloat16>());
-    g.gate_weight_ptr = reinterpret_cast<bfloat16_t*>(gate_proj_weights.data_ptr<torch::BFloat16>());
-    g.down_weight_ptr = reinterpret_cast<bfloat16_t*>(down_proj_weights.data_ptr<torch::BFloat16>());
-
-    g.lm_head_norm_ptr   = reinterpret_cast<bfloat16_t*>(lm_head_norm_weights.data_ptr<torch::BFloat16>());
-    g.lm_head_weight_ptr = reinterpret_cast<bfloat16_t*>(lm_head_weights.data_ptr<torch::BFloat16>());
-    g.logits_ptr         = reinterpret_cast<bfloat16_t*>(logits.data_ptr<torch::BFloat16>());
-
-    g.barrier_ptr        = barriers.data_ptr<int32_t>();
-    g.num_layer_barriers = static_cast<int32_t>(barriers.size(1));
-
-    g.attn_scale   = attn_scale;
+    Globals g{};
+    g.instructions = make_view<int, 1, kSMs, -1, kInstructionWidth>(
+        instructions, "instructions", dev);
+    g.hidden_states = make_view<bf16, 1, 1, 1, kHidden>(
+        hidden_states, "hidden_states", dev);
+    g.qkv_raw = make_view<bf16, 1, 1, 1, kQkv>(qkv_raw, "qkv_raw", dev);
+    g.q_post_rope = make_view<bf16, 1, 1, 1, kQuery>(q_post_rope, "q_post_rope", dev);
+    g.k_cache = make_view<bf16, -1, -1, kKVHeads, kHeadDim>(k_cache, "k_cache", dev);
+    g.v_cache = make_view<bf16, -1, -1, kKVHeads, kHeadDim>(v_cache, "v_cache", dev);
+    g.attn_out = make_view<bf16, 1, 1, 1, kQuery>(attn_out, "attn_out", dev);
+    g.attn_lse_intermediates = make_view<float, 1, 1, kQueryHeads, -1>(
+        attn_lse_intermediates, "attn_lse_intermediates", dev);
+    g.attn_out_intermediates = make_view<float, 1, kQueryHeads, -1, kHeadDim>(
+        attn_out_intermediates, "attn_out_intermediates", dev);
+    TORCH_CHECK(
+        g.attn_lse_intermediates.cols() >= attention::kMaxPartials &&
+        g.attn_out_intermediates.rows() == g.attn_lse_intermediates.cols(),
+        "attention intermediate columns must match and cover kMaxPartials");
+    g.silu_out = make_view<bf16, 1, 1, 1, kIntermediate>(silu_out, "silu_out", dev);
+    g.logits = make_view<bf16, 1, 1, 1, kVocab>(logits, "logits", dev);
+    g.attn_norm_weights = make_view<bf16, 1, 1, -1, kHidden>(
+        attn_norm_weights, "attn_norm_weights", dev);
+    g.q_norm_weights = make_view<bf16, 1, 1, -1, kHeadDim>(
+        q_norm_weights, "q_norm_weights", dev);
+    g.k_norm_weights = make_view<bf16, 1, 1, -1, kHeadDim>(
+        k_norm_weights, "k_norm_weights", dev);
+    g.qkv_weights = make_view<bf16, 1, -1, kQkv, kHidden>(qkv_weights, "qkv_weights", dev);
+    g.rope_cos = make_view<float, 1, 1, -1, kHeadDim>(rope_cos, "rope_cos", dev);
+    g.rope_sin = make_view<float, 1, 1, -1, kHeadDim>(rope_sin, "rope_sin", dev);
+    g.o_weights = make_view<bf16, 1, -1, kHidden, kQuery>(o_weights, "o_weights", dev);
+    g.mlp_norm_weights = make_view<bf16, 1, 1, -1, kHidden>(
+        mlp_norm_weights, "mlp_norm_weights", dev);
+    g.up_weights = make_view<bf16, 1, -1, kIntermediate, kHidden>(
+        up_weights, "up_weights", dev);
+    g.gate_weights = make_view<bf16, 1, -1, kIntermediate, kHidden>(
+        gate_weights, "gate_weights", dev);
+    g.down_weights = make_view<bf16, 1, -1, kHidden, kIntermediate>(
+        down_weights, "down_weights", dev);
+    g.lm_head_norm_weights = make_view<bf16, 1, 1, 1, kHidden>(
+        lm_head_norm_weights, "lm_head_norm_weights", dev);
+    g.lm_head_weights = make_view<bf16, 1, 1, kVocab, kHidden>(
+        lm_head_weights, "lm_head_weights", dev);
+    g.Bar = make_view<unsigned, -1, -1, -1, -1>(Bar, "Bar", dev);
+    g.decode_state = make_view<int, 1, 1, 1, 3>(decode_state, "decode_state", dev);
+    g.host_position = host_position;
+    g.attn_scale = attn_scale;
     g.rms_norm_eps = rms_norm_eps;
-    g.max_splits   = static_cast<int32_t>(attn_lse_intermediates.size(1));
 
-    size_t smem_size = sizeof(SmemLayout);
-
-    cudaError_t err_attr = cudaFuncSetAttribute(
-        mk_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(smem_size)
-    );
-    if (err_attr != cudaSuccess) {
-        return;
+    if (num_steps > 0) {
+        TORCH_CHECK(g.instructions.rows() <= KernelConfig::QUEUE_CHUNK,
+                    "greedy instruction table exceeds shared queue capacity");
+        TORCH_CHECK(host_position == -1 && g.Bar.batch() == 2, "greedy decode requires banked state");
+        TORCH_CHECK(embed_tokens && output_tokens && argmax_vals && argmax_idxs && step_sync,
+                    "missing greedy decode buffers");
+        TORCH_CHECK(output_tokens->dim() == 2 && output_tokens->size(0) == 1 &&
+                    prompt_len >= 0 && int64_t(prompt_len) + num_steps < output_tokens->size(1),
+                    "invalid greedy output window");
+        g.embed_tokens = make_view<bf16, 1, 1, kVocab, kHidden>(*embed_tokens, "embed_tokens", dev).raw_ptr;
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(g.embed_tokens) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(g.hidden_states.raw_ptr) % 16 == 0,
+                    "embedding copy requires 16-byte alignment");
+        g.output_tokens = make_view<int64_t, 1, 1, 1, -1>(*output_tokens, "output_tokens", dev).raw_ptr;
+        g.argmax_vals = make_view<float, 1, 1, 1, kSMs>(*argmax_vals, "argmax_vals", dev).raw_ptr;
+        g.argmax_idxs = make_view<int, 1, 1, 1, kSMs>(*argmax_idxs, "argmax_idxs", dev).raw_ptr;
+        g.step_sync = make_view<unsigned, 1, 1, 1, 3>(*step_sync, "step_sync", dev).raw_ptr;
+        g.prompt_len = prompt_len;
+        g.num_steps = num_steps;
     }
 
-    int grid_size = static_cast<int>(instructions.size(0));
-    mk_kernel<<<grid_size, KernelConfig::NUM_THREADS, smem_size>>>(g);
+    megakernel::configure_max_smem(
+        dev, g.dynamic_shared_memory(), decode<false>, decode<true>);
 
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        return;
-    }
+    cudaStream_t stream = megakernel::resolve_cuda_stream(stream_obj, dev);
+    if (num_steps > 0)
+        decode<true><<<g.grid(), g.block(), g.dynamic_shared_memory(), stream>>>(g);
+    else
+        decode<false><<<g.grid(), g.block(), g.dynamic_shared_memory(), stream>>>(g);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+} // namespace qwen
+
+PYBIND11_MODULE(MK_MODULE_NAME, m) {
+    m.doc() = "Qwen3-0.6B single-batch A100 persistent decode";
+    m.def("mk", &qwen::launch_mk,
+          "Launch the Qwen3-0.6B A100 persistent decode MegaKernel",
+          py::arg("instructions"),
+          py::arg("hidden_states"),
+          py::arg("qkv_raw"),
+          py::arg("q_post_rope"),
+          py::arg("k_cache"),
+          py::arg("v_cache"),
+          py::arg("attn_out"),
+          py::arg("attn_lse_intermediates"),
+          py::arg("attn_out_intermediates"),
+          py::arg("silu_out"),
+          py::arg("logits"),
+          py::arg("attn_norm_weights"),
+          py::arg("q_norm_weights"),
+          py::arg("k_norm_weights"),
+          py::arg("qkv_weights"),
+          py::arg("rope_cos"),
+          py::arg("rope_sin"),
+          py::arg("o_weights"),
+          py::arg("mlp_norm_weights"),
+          py::arg("up_weights"),
+          py::arg("gate_weights"),
+          py::arg("down_weights"),
+          py::arg("lm_head_norm_weights"),
+          py::arg("lm_head_weights"),
+          py::arg("Bar"),
+          py::arg("decode_state"),
+          py::arg("host_position"),
+          py::arg("attn_scale"),
+          py::arg("rms_norm_eps"),
+          py::arg("stream") = py::none(),
+          py::arg("embed_tokens") = py::none(), py::arg("output_tokens") = py::none(),
+          py::arg("argmax_vals") = py::none(), py::arg("argmax_idxs") = py::none(),
+          py::arg("step_sync") = py::none(), py::arg("prompt_len") = 0, py::arg("num_steps") = 0);
 }

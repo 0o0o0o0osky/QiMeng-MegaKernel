@@ -1,73 +1,41 @@
 #pragma once
 
-// Instruction opcodes for the decode MegaKernel.
-// These values must stay in sync with the Python scheduler
-// defined in decode_schedule/instructions/instruction_defs.py.
-//
-// RMS_QKV_GEMV
-#define OPCODE_RMS_QKV_GEMV        1
-#define OPCODE_ATTENTION_PARTIAL   2
-#define OPCODE_ATTENTION_REDUCTION 3
-#define OPCODE_O_PROJ_RESIDUAL     4
-#define OPCODE_RMS_UPGATE_SILU     5
-#define OPCODE_DOWN_PROJ_RESIDUAL  6
-#define OPCODE_RMS_LM_HEAD         7
+#include <megakernel/common/executor.cuh>
+#include "globals.cuh"
+#include "include/barrier.cuh"
 
-// Barrier rows are the zero-based opcodes, matching the H100 kernels.
+namespace qwen {
+
+enum Opcode : int {
+    NoOp = 0,
+    Qkv = 1,
+    Attention = 2,
+    Reduction = 3,
+    OProj = 4,
+    UpGate = 5,
+    DownProj = 6,
+    LmHead = 7,
+};
+
 #define BARRIER_ROW(opcode) ((opcode) - 1)
 
-namespace megakernel {
+__device__ __forceinline__ unsigned *counter(const DecodeStep &g, int layer, int opcode, int slot) {
+    return g.active_barriers + (layer * g.Bar.rows() + BARRIER_ROW(opcode)) * g.Bar.cols() + slot;
+}
 
-struct QwenGlobals;
-struct SmemLayout;
+__device__ __forceinline__ void acquire_count(unsigned *ptr, unsigned target) {
+    megakernel::acquire_count(ptr, target);
+}
 
-// RMS + QKV GEMV stage. Q/K norm and RoPE are applied in decode attention.
-__device__ __forceinline__
-void rms_qkv_gemv(
-    QwenGlobals& g,
-    SmemLayout&  smem
-);
+__device__ __forceinline__ void await_count(unsigned *ptr, unsigned target) {
+    megakernel::await_count(ptr, target);
+}
 
-// Decode attention split-KV computation, including Q/K norm and RoPE.
-__device__ __forceinline__
-void decode_attention_splitkv(
-    QwenGlobals& g,
-    SmemLayout&  smem
-);
+__device__ __forceinline__ void publish_count(unsigned *ptr, int count) {
+    megakernel::publish_count(ptr, count);
+}
 
-// Decode attention reduction.
-__device__ __forceinline__
-void decode_attention_reduction(
-    QwenGlobals& g,
-    SmemLayout&  smem
-);
+using megakernel::dispatch_op;
+using megakernel::max_scratch_bytes;
 
-// O projection GEMV + residual addition.
-__device__ __forceinline__
-void oproj_gemv_residual(
-    QwenGlobals& g,
-    SmemLayout&  smem
-);
-
-// RMS norm + Up/Gate projection GEMV + SiLU.
-__device__ __forceinline__
-void rms_upgate_gemv_silu(
-    QwenGlobals& g,
-    SmemLayout&  smem
-);
-
-// Down projection GEMV + residual (atomic add).
-__device__ __forceinline__
-void down_proj_gemv_residual(
-    QwenGlobals& g,
-    SmemLayout&  smem
-);
-
-// RMS norm + LM Head GEMV.
-__device__ __forceinline__
-void rms_lmhead_gemv(
-    QwenGlobals& g,
-    SmemLayout&  smem
-);
-
-}  // namespace megakernel
+}  // namespace qwen

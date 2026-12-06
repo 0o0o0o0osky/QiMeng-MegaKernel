@@ -1,416 +1,131 @@
 #pragma once
-#include <cute/tensor.hpp>
-#include <cutlass/numeric_types.h>
-#include <cstdint>
 
+#include "include/tensor_view.cuh"
+#include "kernel_config.cuh"
 #include "llama_config.cuh"
+#include "instruction_list.cuh"
 
-namespace megakernel {
-    using namespace cute;
-    using bfloat16_t = cutlass::bfloat16_t;
+namespace llama_mb {
 
-    struct LlamaGlobals {
-        // -----------------------------------------------------------------------
-        // Instruction / sync
-        // -----------------------------------------------------------------------
-        int32_t*    instruction_ptr;
-        int32_t*    barrier_ptr;
+using qimeng_megakernel::ampere::bf16;
+using qimeng_megakernel::ampere::TensorView;
 
-        // -----------------------------------------------------------------------
-        // Runtime state
-        // -----------------------------------------------------------------------
-        int32_t     batch_size;     // actual batch rows (2..16)
-        // Scalar decode index for all rows when position_ids_ptr == nullptr (tests, lockstep).
-        uint32_t    pos_id;
-        // Per-row decode indices [batch_size], int32 contiguous on device; nullptr => use pos_id.
-        int32_t*    position_ids_ptr;
-        // Per-row predication: nullptr => all active; else nonzero => active (writes q_post_rope/KV).
-        uint8_t*    active_mask_ptr;
-        int32_t     num_insts;
-        int32_t     max_seq_len;
-        int32_t     num_layer_barriers;
-        int32_t     max_splits;
-        // Per-batch barrier stride: NUM_Q_HEADS + 2*NUM_KV_HEADS = 48.
-        // barriers last dim = barrier_stride * batch_size.
-        int32_t     barrier_stride;
+struct globals {
+    const bf16 *embed_tokens;
+    int64_t *output_tokens;
+    float *argmax_vals;
+    int *argmax_idxs;
+    unsigned *step_sync;  // Embedding publications, CTA arrivals, completed steps.
+    int out_stride, prompt_len, num_steps;
+    using instruction_t =
+        TensorView<int, 1, -1, -1, a100_mb16_config::INSTRUCTION_WIDTH>;
+    using barrier_t = TensorView<unsigned, -1, NUM_LAYERS, BARRIER_ROWS, BARRIER_SLOTS>;
+    using decode_state_t = TensorView<int, 1, 1, 1, 3>;
 
-        float       attn_scale;
-        float       rms_norm_eps;
+    using hidden_t = TensorView<bf16, 1, 1, BATCH_CAPACITY, HIDDEN_DIM>;
+    using intermediate_t =
+        TensorView<bf16, 1, 1, BATCH_CAPACITY, INTERMEDIATE_DIM>;
+    using logits_t = TensorView<bf16, 1, 1, BATCH_CAPACITY, VOCAB_SIZE>;
 
-        // -----------------------------------------------------------------------
-        // Activation / output buffers  (multi-batch: 2-D pointers)
-        // -----------------------------------------------------------------------
-        bfloat16_t* hidden_state_ptr;   // [batch_size, HIDDEN_DIM]
-        // Instance-selected RMS staging before QKV, Up/Gate, and LM-head GEMM.
-        bfloat16_t* attn_rms_out_ptr;   // [batch_size, HIDDEN_DIM]
-        bfloat16_t* mlp_rms_out_ptr;    // [batch_size, HIDDEN_DIM]
-        bfloat16_t* lm_head_rms_out_ptr; // [batch_size, HIDDEN_DIM]
-        bfloat16_t* q_post_rope_ptr;    // [batch_size, HIDDEN_DIM]
-        bfloat16_t* attn_out_ptr;       // [batch_size, HIDDEN_DIM]
-        bfloat16_t* silu_out_ptr;       // [batch_size, INTERM_DIM]
-        float*      attn_lse_ptr;       // [NUM_HEADS, max_splits]  (per-head per-split)
-        float*      attn_out_inter_ptr; // [NUM_HEADS, max_splits, HEAD_DIM]
-        uint8_t*    attn_partial_valid_ptr; // [batch_size, NUM_Q_HEADS, max_splits]
-        bfloat16_t* logits_ptr;         // [VOCAB_SIZE]
+    // [layer, M tile, K tile, 32 lanes x 8 bf16] is also the pybind
+    // shape contract. A row-major weight cannot be consumed as a fragment.
+    template <int Layers, int M, int K>
+    using packed_weight_t = TensorView<bf16, Layers, M / 16, K / 16, 256>;
+    using norm_t = TensorView<bf16, 1, 1, NUM_LAYERS, HIDDEN_DIM>;
+    using final_norm_t = TensorView<bf16, 1, 1, 1, HIDDEN_DIM>;
+    using rope_t = TensorView<float, 1, 1, -1, HEAD_DIM>;
 
-        // -----------------------------------------------------------------------
-        // Weights
-        // -----------------------------------------------------------------------
-        bfloat16_t* attn_norm_ptr;      // [NUM_LAYERS, HIDDEN_DIM]
-        bfloat16_t* qkv_weight_ptr;     // [NUM_LAYERS, QKV_OUT_DIM, HIDDEN_DIM]
-        bfloat16_t* o_weight_ptr;       // [NUM_LAYERS, HIDDEN_DIM, HIDDEN_DIM]
-        bfloat16_t* mlp_norm_ptr;       // [NUM_LAYERS, HIDDEN_DIM]
-        bfloat16_t* up_weight_ptr;      // [NUM_LAYERS, INTERM_DIM, HIDDEN_DIM]
-        bfloat16_t* gate_weight_ptr;    // [NUM_LAYERS, INTERM_DIM, HIDDEN_DIM]
-        bfloat16_t* down_weight_ptr;    // [NUM_LAYERS, HIDDEN_DIM, INTERM_DIM]
-        bfloat16_t* lm_head_norm_ptr;   // [HIDDEN_DIM]
-        bfloat16_t* lm_head_weight_ptr; // [VOCAB_SIZE, HIDDEN_DIM]
+    // Python presents [L,B,S,KVH,D] as [L,B*S,KVH,D] for the 4D TensorView ABI.
+    // Indexing below reconstructs the logical B/S axes.
+    using kv_t =
+        TensorView<bf16, NUM_LAYERS, -1, NUM_KV_HEADS, HEAD_DIM>;
+    using down_partials_t =
+        TensorView<float, 1, DOWN_SPLIT_K, BATCH_CAPACITY, HIDDEN_DIM>;
+    using control_i64_t = TensorView<long, 1, 1, 1, -1>;
+    using control_u8_t = TensorView<uint8_t, 1, 1, 1, -1>;
 
-        float*      rope_cos_ptr;       // [max_seq_len, HEAD_DIM]
-        float*      rope_sin_ptr;       // [max_seq_len, HEAD_DIM]
+    instruction_t instructions;
+    hidden_t hidden_states;
+    hidden_t q_post_rope;
+    kv_t k_cache;
+    kv_t v_cache;
+    hidden_t attn_out;
+    intermediate_t silu_out;
+    logits_t logits;
+    hidden_t attn_rms_out;
+    hidden_t mlp_rms_out;
+    hidden_t lm_head_rms_out;
+    down_partials_t down_partials;
 
-        // -----------------------------------------------------------------------
-        // KV cache  [NUM_LAYERS, batch_size, max_seq_len, KV_HEADS, HEAD_DIM]
-        // -----------------------------------------------------------------------
-        bfloat16_t* k_cache_ptr;
-        bfloat16_t* v_cache_ptr;
+    norm_t attn_norm_weights;
+    packed_weight_t<NUM_LAYERS, QKV_OUT_DIM, HIDDEN_DIM> qkv_weights;
+    rope_t rope_cos;
+    rope_t rope_sin;
+    packed_weight_t<NUM_LAYERS, HIDDEN_DIM, HIDDEN_DIM> o_proj_weights;
+    norm_t mlp_norm_weights;
+    packed_weight_t<NUM_LAYERS, INTERMEDIATE_DIM, HIDDEN_DIM> up_proj_weights;
+    packed_weight_t<NUM_LAYERS, INTERMEDIATE_DIM, HIDDEN_DIM> gate_proj_weights;
+    packed_weight_t<NUM_LAYERS, HIDDEN_DIM, INTERMEDIATE_DIM> down_proj_weights;
+    final_norm_t lm_head_norm_weights;
+    packed_weight_t<1, VOCAB_SIZE, HIDDEN_DIM> lm_head_weights;
+    barrier_t Bar;
+    decode_state_t decode_state;
+    int host_position;
 
-        // -----------------------------------------------------------------------
-        // Optional debug buffer (null in production; allocated by test when needed)
-        // -----------------------------------------------------------------------
-        float*      debug_buf;
+    control_i64_t position_ids;
+    control_u8_t active_mask;
+    int batch_size;
+    int max_seq_len;
+    float attn_scale;
+    float rms_norm_eps;
 
-#if defined(ENABLE_PROFILING) || defined(ENABLE_BOUNDARY_PROFILING)
-        int64_t*    prof_ptr;
-        int32_t     prof_max_insts;
-#endif
-
-        // =======================================================================
-        // Tensor accessors
-        // =======================================================================
-
-        // Hidden state: [batch_size, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_hidden_state() const {
-            return make_tensor(
-                make_gmem_ptr(hidden_state_ptr),
-                make_shape(batch_size, Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Attention RMS output (post-norm), consumed by QKV GEMM: [batch_size, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_attn_rms_out() const {
-            return make_tensor(
-                make_gmem_ptr(attn_rms_out_ptr),
-                make_shape(batch_size, Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // MLP RMS output (post-norm), consumed by UpGate GEMM: [batch_size, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_mlp_rms_out() const {
-            return make_tensor(
-                make_gmem_ptr(mlp_rms_out_ptr),
-                make_shape(batch_size, Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Final RMS output (post-norm), consumed by LM-head GEMM: [batch_size, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_lm_head_rms_out() const {
-            return make_tensor(
-                make_gmem_ptr(lm_head_rms_out_ptr),
-                make_shape(batch_size, Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Q after RoPE: [batch_size, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_q_post_rope() const {
-            return make_tensor(
-                make_gmem_ptr(q_post_rope_ptr),
-                make_shape(batch_size, Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Attn norm weights: [NUM_LAYERS, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_attn_norm() const {
-            return make_tensor(
-                make_gmem_ptr(attn_norm_ptr),
-                make_shape(Int<LlamaConfig::NUM_LAYERS>{}, Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // QKV weights: [NUM_LAYERS, QKV_OUT_DIM, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_qkv_weight() const {
-            return make_tensor(
-                make_gmem_ptr(qkv_weight_ptr),
-                make_shape(Int<LlamaConfig::NUM_LAYERS>{},
-                           Int<LlamaConfig::QKV_OUT_DIM>{},
-                           Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // O projection weights: [NUM_LAYERS, HIDDEN_DIM, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_o_weight() const {
-            return make_tensor(
-                make_gmem_ptr(o_weight_ptr),
-                make_shape(Int<LlamaConfig::NUM_LAYERS>{},
-                           Int<LlamaConfig::HIDDEN_DIM>{},
-                           Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // MLP norm weights: [NUM_LAYERS, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_mlp_norm() const {
-            return make_tensor(
-                make_gmem_ptr(mlp_norm_ptr),
-                make_shape(Int<LlamaConfig::NUM_LAYERS>{}, Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Up projection weights: [NUM_LAYERS, INTERM_DIM, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_up_weight() const {
-            return make_tensor(
-                make_gmem_ptr(up_weight_ptr),
-                make_shape(Int<LlamaConfig::NUM_LAYERS>{},
-                           Int<LlamaConfig::INTERM_DIM>{},
-                           Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Gate projection weights: [NUM_LAYERS, INTERM_DIM, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_gate_weight() const {
-            return make_tensor(
-                make_gmem_ptr(gate_weight_ptr),
-                make_shape(Int<LlamaConfig::NUM_LAYERS>{},
-                           Int<LlamaConfig::INTERM_DIM>{},
-                           Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Down projection weights: [NUM_LAYERS, HIDDEN_DIM, INTERM_DIM]
-        __device__ __forceinline__ auto get_down_weight() const {
-            return make_tensor(
-                make_gmem_ptr(down_weight_ptr),
-                make_shape(Int<LlamaConfig::NUM_LAYERS>{},
-                           Int<LlamaConfig::HIDDEN_DIM>{},
-                           Int<LlamaConfig::INTERM_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Final RMS norm weights: [HIDDEN_DIM]
-        __device__ __forceinline__ auto get_lm_head_norm() const {
-            return make_tensor(
-                make_gmem_ptr(lm_head_norm_ptr),
-                make_shape(Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // LM head weights: [VOCAB_SIZE, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_lm_head_weight() const {
-            return make_tensor(
-                make_gmem_ptr(lm_head_weight_ptr),
-                make_shape(Int<LlamaConfig::VOCAB_SIZE>{},
-                           Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // RoPE cos/sin: [max_seq_len, HEAD_DIM]
-        __device__ __forceinline__ auto get_rope_cos() const {
-            return make_tensor(
-                make_gmem_ptr(rope_cos_ptr),
-                make_shape(max_seq_len, Int<LlamaConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-        __device__ __forceinline__ auto get_rope_sin() const {
-            return make_tensor(
-                make_gmem_ptr(rope_sin_ptr),
-                make_shape(max_seq_len, Int<LlamaConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // KV cache: [NUM_LAYERS, batch_size, max_seq_len, KV_HEADS, HEAD_DIM]
-        __device__ __forceinline__ auto get_k_cache() const {
-            return make_tensor(
-                make_gmem_ptr(k_cache_ptr),
-                make_shape(Int<LlamaConfig::NUM_LAYERS>{},
-                           batch_size,
-                           max_seq_len,
-                           Int<LlamaConfig::NUM_KV_HEADS>{},
-                           Int<LlamaConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-        __device__ __forceinline__ auto get_v_cache() const {
-            return make_tensor(
-                make_gmem_ptr(v_cache_ptr),
-                make_shape(Int<LlamaConfig::NUM_LAYERS>{},
-                           batch_size,
-                           max_seq_len,
-                           Int<LlamaConfig::NUM_KV_HEADS>{},
-                           Int<LlamaConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Barriers: [NUM_LAYERS, num_layer_barriers, barrier_stride * batch_size]
-        // Uses the actual last-dim size so multi-layer strides are correct.
-        __device__ __forceinline__ auto get_barrier() const {
-            return make_tensor(
-                make_gmem_ptr(barrier_ptr),
-                make_shape(Int<LlamaConfig::NUM_LAYERS>{},
-                           num_layer_barriers,
-                           (int)(barrier_stride * batch_size)),
-                LayoutRight{}
-            );
-        }
-
-        // Instructions: [num_insts, 32]  (per-SM slice already applied before passing)
-        __device__ __forceinline__ auto get_instruction() const {
-            return make_tensor(
-                make_gmem_ptr(instruction_ptr),
-                make_shape(num_insts, Int<32>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Attention LSE intermediate view shared with the single-batch layout:
-        // [NUM_HEADS, max_splits].
-        __device__ __forceinline__ auto get_attn_lse_intermediates() const {
-            return make_tensor(
-                make_gmem_ptr(attn_lse_ptr),
-                make_shape(Int<LlamaConfig::NUM_HEADS>{}, max_splits),
-                LayoutRight{}
-            );
-        }
-
-        // Multi-batch LSE: [batch_size, NUM_Q_HEADS, max_splits]
-        __device__ __forceinline__ auto get_attn_lse_inter_mb() const {
-            return make_tensor(
-                make_gmem_ptr(attn_lse_ptr),
-                make_shape(batch_size,
-                           Int<LlamaConfig::NUM_Q_HEADS>{},
-                           max_splits),
-                LayoutRight{}
-            );
-        }
-
-        // Multi-batch O intermediates: [batch_size, NUM_Q_HEADS, max_splits, HEAD_DIM]
-        __device__ __forceinline__ auto get_attn_out_inter_mb() const {
-            return make_tensor(
-                make_gmem_ptr(attn_out_inter_ptr),
-                make_shape(batch_size,
-                           Int<LlamaConfig::NUM_Q_HEADS>{},
-                           max_splits,
-                           Int<LlamaConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Multi-batch partial validity: [batch_size, NUM_Q_HEADS, max_splits]
-        __device__ __forceinline__ auto get_attn_partial_valid_mb() const {
-            return make_tensor(
-                make_gmem_ptr(attn_partial_valid_ptr),
-                make_shape(batch_size,
-                           Int<LlamaConfig::NUM_Q_HEADS>{},
-                           max_splits),
-                LayoutRight{}
-            );
-        }
-
-        // Final attention output: [batch_size, HIDDEN_DIM]
-        __device__ __forceinline__ auto get_attn_out() const {
-            return make_tensor(
-                make_gmem_ptr(attn_out_ptr),
-                make_shape(batch_size, Int<LlamaConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Multi-batch attn output viewed as [batch_size, NUM_Q_HEADS, HEAD_DIM]
-        __device__ __forceinline__ auto get_attn_out_mb() const {
-            return make_tensor(
-                make_gmem_ptr(attn_out_ptr),
-                make_shape(batch_size,
-                           Int<LlamaConfig::NUM_Q_HEADS>{},
-                           Int<LlamaConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // SiLU output: [batch_size, INTERM_DIM]
-        __device__ __forceinline__ auto get_silu_out() const {
-            return make_tensor(
-                make_gmem_ptr(silu_out_ptr),
-                make_shape(batch_size, Int<LlamaConfig::INTERM_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Final logits: [batch_size, VOCAB_SIZE]
-        __device__ __forceinline__ auto get_logits() const {
-            return make_tensor(
-                make_gmem_ptr(logits_ptr),
-                make_shape(batch_size, Int<LlamaConfig::VOCAB_SIZE>{}),
-                LayoutRight{}
-            );
-        }
-
-        // Volatile pointer to a specific barrier slot for a given batch row.
-        // barriers layout: [NUM_LAYERS, num_layer_barriers, barrier_stride * batch_size]
-        // barrier_stride = NUM_Q_HEADS + 2*NUM_KV_HEADS = 48.
-        __device__ __forceinline__ volatile int32_t* barrier_for_batch(
-            int layer, int row, int batch_idx, int head_offset
-        ) const {
-            long flat_last = (long)barrier_stride * batch_size;
-            long idx = (long)layer * num_layer_barriers * flat_last
-                     + (long)row   * flat_last
-                     + (long)batch_idx * barrier_stride
-                     + head_offset;
-            return reinterpret_cast<volatile int32_t*>(barrier_ptr + idx);
-        }
-
-        // Global (non-per-batch) barrier pointer: barriers[layer, row, head_offset].
-        // Used for OPCODE_QKV_GEMM_ROPE barriers which are written once for all
-        // batches by the QKV CTA (which processes every batch row in one sweep).
-        __device__ __forceinline__ volatile int32_t* barrier_global(
-            int layer, int row, int head_offset
-        ) const {
-            long flat_last = (long)barrier_stride * batch_size;
-            long idx = (long)layer * num_layer_barriers * flat_last
-                     + (long)row   * flat_last
-                     + head_offset;
-            return reinterpret_cast<volatile int32_t*>(barrier_ptr + idx);
-        }
-    };
-
-    /** RoPE / KV slot index for batch row m (PyVM decode_pos_id_for_batch). */
-    __device__ __forceinline__ int32_t row_position(LlamaGlobals const& g, int m) {
-        if (g.position_ids_ptr != nullptr) {
-            return g.position_ids_ptr[m];
-        }
-        return static_cast<int32_t>(g.pos_id);
+    __host__ dim3 grid() const { return dim3(A100_SM_COUNT); }
+    __host__ dim3 block() const { return dim3(a100_mb16_config::NUM_THREADS); }
+    __host__ int dynamic_shared_memory() const {
+        return a100_mb16_config::DYNAMIC_SHARED_MEMORY;
     }
 
-    /** If active_mask_ptr set, only nonzero rows participate in epilogue writes. */
-    __device__ __forceinline__ bool row_active(LlamaGlobals const& g, int m) {
-        if (g.active_mask_ptr == nullptr) {
-            return true;
-        }
-        return g.active_mask_ptr[m] != static_cast<uint8_t>(0);
+    __device__ inline bool row_active(int b) const {
+        return b >= 0 && b < batch_size && active_mask.raw_ptr[b] != 0;
     }
+    __device__ inline long position(int b) const {
+        return position_ids.raw_ptr[b];
+    }
+    __device__ inline long kv_index(int layer, int b, int pos, int head,
+                                    int d) const {
+        return (((long)layer * batch_size + b) * max_seq_len + pos) *
+                   NUM_KV_HEADS * HEAD_DIM +
+               head * HEAD_DIM + d;
+    }
+};
 
-}  // namespace megakernel
+// Each CTA snapshots the launch's position and barrier bank exactly once. In
+// the autonomous full schedule all 132 SMs contribute to layer-0 QKV and
+// layer-15 UpGate before LM head runs, so CTA 0 cannot advance ahead of reads.
+struct decode_step : globals {
+    int pos_id, parity, auto_advance;
+    unsigned *active_barriers;
+
+    __device__ __forceinline__ explicit decode_step(const globals &args) : globals(args) {
+        const volatile int *state = decode_state.raw_ptr;
+        pos_id = host_position;
+        parity = 0;
+        auto_advance = 0;
+        if (host_position == -1) {
+            pos_id = state[0];
+            parity = state[1];
+            auto_advance = state[2];
+        }
+        if ((Bar.batch() != 1 && Bar.batch() != 2) ||
+            unsigned(parity) >= unsigned(Bar.batch()) ||
+            unsigned(auto_advance) > 1 ||
+            (auto_advance && Bar.batch() != 2) ||
+            (host_position == -1 &&
+             (pos_id < 0 || pos_id >= max_seq_len ||
+              pos_id >= rope_cos.rows() || pos_id >= rope_sin.rows())))
+            asm volatile("trap;");
+        active_barriers = Bar.raw_ptr + size_t(parity) * Bar.stride<0>();
+    }
+};
+
+}  // namespace llama_mb

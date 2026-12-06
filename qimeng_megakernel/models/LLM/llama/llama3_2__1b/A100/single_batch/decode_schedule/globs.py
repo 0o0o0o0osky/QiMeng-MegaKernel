@@ -1,4 +1,4 @@
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
@@ -35,30 +35,14 @@ class Globals:
     silu_out: Optional[torch.Tensor] = None
     logits: Optional[torch.Tensor] = None
 
-    # Prefill-only: sequence-sized buffers [seq_len, ...].
+    # Prefill-only: sequence-sized buffers [seq_len, ...]. Set when running fused prefill (same as A100).
     hidden_states_seq: Optional[torch.Tensor] = None  # [S, hidden_size]
-    prefill_q_seq: Optional[torch.Tensor] = None  # [S, n_heads, head_dim]
-    attn_out_seq: Optional[torch.Tensor] = None  # [S, n_heads * head_dim]
+    prefill_q_seq: Optional[torch.Tensor] = None    # [S, n_heads, head_dim] for causal SDPA
+    attn_out_seq: Optional[torch.Tensor] = None    # [S, n_heads * head_dim] before o_proj
 
-    def diff(self, other: "Globals", skip_kv_cache: bool = False):
-        for field in fields(self):
-            name = field.name
-            attr = getattr(self, name)
-            other_attr = getattr(other, name)
-            if not isinstance(attr, torch.Tensor):
-                continue
-            if "weights" in name or name in {"rope_cos", "rope_sin"}:
-                continue
-            if skip_kv_cache and "cache" in name:
-                continue
-            diff_tensors(attr, other_attr, name)
-
-
-def diff_tensors(a: torch.Tensor, b: torch.Tensor, name: str):
-    a = a.float()
-    b = b.float()
-    diff = a - b
-    adiff = diff.abs()
-    rdiff = 2 * adiff / (a.abs() + b.abs() + 1e-6)
-    print(f"{name}: max adiff: {adiff.max()}, mean rdiff: {rdiff.mean()}")
-    return diff, adiff, rdiff
+    decode_state: Optional[torch.Tensor] = None  # int32 [position, barrier bank, auto-advance]
+    _mk_instruction_copy: Optional[torch.Tensor] = field(default=None, init=False, repr=False)
+    # Aliases retain the original storage metadata to detect resize_ and set_.
+    _mk_aliases: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict, init=False, repr=False
+    )

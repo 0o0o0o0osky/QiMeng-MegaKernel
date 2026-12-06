@@ -1,87 +1,39 @@
 #pragma once
 
-#define OPCODE_RMS_QKV_GEMV_ROPE   1
-#define OPCODE_ATTENTION_PARTIAL   2
-#define OPCODE_ATTENTION_REDUCTION 3
-#define OPCODE_O_PROJ_RESIDUAL     4
-#define OPCODE_ROUTER_GEMV         8
-#define OPCODE_ROUTER_SOFTMAX_TOPK 9
-#define OPCODE_SHARED_UPGATE_SILU 10
-#define OPCODE_SHARED_DOWNPROJ   11
-#define OPCODE_ROUTED_UPGATE_SILU 12
-#define OPCODE_ROUTED_DOWNPROJ    13
-#define OPCODE_MOE_COMBINE_COMMIT 14
-#define OPCODE_RMS_LMHEAD_GEMV     7
+#include <megakernel/common/executor.cuh>
+#include "globals.cuh"
+#include "include/barrier.cuh"
 
-namespace megakernel {
+// ============================================================================
+// instruction_list.cuh: Opcode enum and barrier helpers for
+// Qwen1.5-MoE-A2.7B A100 single-batch decode.
+// ============================================================================
 
-struct QwenGlobals;
-struct SmemLayout;
+namespace qwen_moe {
 
-__device__ __forceinline__
-void rms_qkv_gemv_rope(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
+enum Opcode : int {
+    NoOp = 0,
+    Qkv = 1,
+    Attention = 2,
+    Reduction = 3,
+    OProj = 4,
+    LmHead = 7,
+    RouterGemv = 8,
+    RouterTopk = 9,
+    SharedUpGate = 10,
+    SharedDownProj = 11,
+    RoutedUpGate = 12,
+    RoutedDownProj = 13,
+    MoeCombine = 14,
+};
 
-__device__ __forceinline__
-void decode_attention_splitkv(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
+#define BARRIER_ROW(opcode) ((opcode) - 1)
 
-__device__ __forceinline__
-void decode_attention_reduction(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
+__device__ __forceinline__ unsigned *counter(const DecodeStep &g, int layer, int opcode, int slot = 0) {
+    return g.counter(layer, BARRIER_ROW(opcode), slot);
+}
 
-__device__ __forceinline__
-void oproj_gemv_residual(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
+using megakernel::dispatch_op;
+using megakernel::max_scratch_bytes;
 
-__device__ __forceinline__
-void router_gemv(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
-
-__device__ __forceinline__
-void router_softmax_topk(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
-
-__device__ __forceinline__
-void shared_expert_upgate_silu(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
-
-__device__ __forceinline__
-void shared_expert_downproj(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
-
-__device__ __forceinline__
-void routed_expert_upgate_silu(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
-
-__device__ __forceinline__
-void routed_expert_downproj(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
-
-__device__ __forceinline__
-void moe_combine_commit(
-    QwenGlobals& g,
-    SmemLayout&   smem
-);
-
-}  // namespace megakernel
+}  // namespace qwen_moe

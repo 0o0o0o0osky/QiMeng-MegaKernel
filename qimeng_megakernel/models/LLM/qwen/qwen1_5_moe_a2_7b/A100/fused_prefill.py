@@ -1,6 +1,3 @@
-# A100 fused prefill for Qwen1.5-MoE-A2.7B: tokenize + fused ops only (no HF forward).
-# Weights: from disk when possible; only load full HF model when no disk path available.
-# KV and seq buffers allocated for prompt_len + max_new_tokens / prompt_len only.
 from __future__ import annotations
 
 import sys
@@ -9,6 +6,7 @@ from typing import Any
 
 import torch
 
+from qimeng_megakernel.models.LLM import cuda_prefill
 from qimeng_megakernel.models.LLM.prefill import InferenceConfig, PrefillOutput
 from qimeng_megakernel.models.LLM.llama.preprocess import _interleave_k_cache
 from qimeng_megakernel.models.LLM.qwen.qwen1_5_moe_a2_7b.weights import (
@@ -59,8 +57,17 @@ def _build_globs_for_prefill_from_weights(
     device: torch.device,
     dtype: torch.dtype,
     max_new_tokens: int | None = None,
+    *,
+    batch_size: int = 1,
 ) -> Globals:
-    """Build A100 Globals for prefill from pre-loaded MoE weight dict. KV length = prompt_len + max_new_tokens; seq buffers length = prompt_len."""
+    """Build A100 Globals for prefill from pre-loaded MoE weight dict.
+
+    KV length = prompt_len + max_new_tokens; seq buffers length = prompt_len.
+    Every field in DECODE_ALLOCATED_FIELDS is filled so the returned globs can be
+    reused by decode without lazy allocation.
+    """
+    if not 1 <= batch_size <= 16:
+        raise ValueError(f"A100 Qwen MoE prefill requires 1 to 16 rows, got {batch_size}")
     QwenMoeConfig.update_from_dict(config)
     device = torch.device(device) if isinstance(device, str) else device
     nlayers = config["num_hidden_layers"]
@@ -80,24 +87,24 @@ def _build_globs_for_prefill_from_weights(
 
     kv_seq_len = prompt_len + (max_new_tokens or 0)
     k_cache = torch.zeros(
-        (nlayers, 1, kv_seq_len, nkv, head_dim),
+        (nlayers, batch_size, kv_seq_len, nkv, head_dim),
         device=device,
         dtype=dtype,
     )
-    k_cache = _interleave_k_cache(k_cache, head_dim).contiguous()
+    if batch_size == 1:
+        k_cache = _interleave_k_cache(k_cache, head_dim).contiguous()
     v_cache = torch.zeros(
-        (nlayers, 1, kv_seq_len, nkv, head_dim),
+        (nlayers, batch_size, kv_seq_len, nkv, head_dim),
         device=device,
         dtype=dtype,
     ).contiguous()
 
-    # Use same num_partials as decode scheduler so attn buffers match instruction schedule
+    # Shared with the decode scheduler so attention buffers match the schedule (A100: 108 SMs).
     num_partials = get_num_partials_for_device(device)
+    # Rows cover opcodes 1..14 (MoE combine) plus one spare.
     n_opcode_slots = QwenMoeConfig.num_opcode_rows
 
     def buf(shape, dt=dtype):
-        if isinstance(shape, int):
-            return torch.zeros(shape, device=device, dtype=dt)
         return torch.zeros(shape, device=device, dtype=dt)
 
     def buf32(shape):
@@ -109,11 +116,59 @@ def _build_globs_for_prefill_from_weights(
     else:
         qkv_bias = qkv_bias.contiguous()
 
+    # 4D routed-expert stacks + their zero-copy 3D flattened views (L*E, rows, cols).
     expert_gate_up = weights["expert_gate_up_proj_weights"].contiguous()
     expert_down = weights["expert_down_proj_weights"].contiguous()
 
-    globs = Globals(
+    if batch_size == 1:
+        globals_type = Globals
+        buffers = dict(
+            router_logits_buf=buf32(num_experts),
+            hidden_states=buf(hidden_size),
+            q_post_rope=buf(nheads * head_dim),
+            attn_out=buf(nheads * head_dim),
+            attn_out_intermediates=buf32([nheads, num_partials, head_dim]),
+            attn_lse_intermediates=buf32([nheads, num_partials]),
+            normed_hidden_states=buf(hidden_size),
+            shared_expert_silu_out=buf(shared_expert_intermediate_size),
+            shared_out=buf(hidden_size),
+            routed_out=buf(hidden_size),
+            routed_out_f32=buf32(hidden_size),
+            routed_silu_buffer=buf(
+                (num_experts_per_tok, QwenMoeConfig.moe_intermediate_size)
+            ),
+            expert_indices=torch.zeros(
+                num_experts_per_tok, device=device, dtype=torch.int64
+            ),
+            expert_weights=buf32(num_experts_per_tok),
+            silu_out=buf(QwenMoeConfig.moe_intermediate_size),
+            logits=buf(vocab_size),
+            hidden_states_seq=torch.zeros(
+                (prompt_len, hidden_size), device=device, dtype=dtype
+            ),
+            prefill_q_seq=torch.zeros(
+                (prompt_len, nheads, head_dim), device=device, dtype=torch.float32
+            ),
+            attn_out_seq=torch.zeros(
+                (prompt_len, nheads * head_dim), device=device, dtype=torch.float32
+            ),
+        )
+    else:
+        from .multi_batch.decode_schedule.globs import Globals as MultiBatchGlobals, decode_buffers
+
+        globals_type = MultiBatchGlobals
+        buffers = decode_buffers(
+            batch_size, prompt_len, kv_seq_len, device, dtype,
+            weights["router_weights"], weights["shared_expert_gate_weights"],
+        )
+
+    globs = globals_type(
         position_id=0,
+        barriers=torch.zeros(
+            (nlayers, n_opcode_slots, QwenMoeConfig.barrier_slots),
+            dtype=torch.int32,
+            device=device,
+        ),
         k_cache=k_cache,
         v_cache=v_cache,
         qkv_weights=weights["qkv_weights"].contiguous(),
@@ -122,7 +177,6 @@ def _build_globs_for_prefill_from_weights(
         attn_norm_weights=weights["attn_norm_weights"].contiguous(),
         mlp_norm_weights=weights["mlp_norm_weights"].contiguous(),
         router_weights=weights["router_weights"].contiguous(),
-        router_logits_buf=buf32(num_experts),
         shared_expert_gate_proj_weights=weights[
             "shared_expert_gate_proj_weights"
         ].contiguous(),
@@ -132,6 +186,7 @@ def _build_globs_for_prefill_from_weights(
         shared_expert_down_proj_weights=weights[
             "shared_expert_down_proj_weights"
         ].contiguous(),
+        # The required layout is (L, 1, hidden), not (L, hidden, 1).
         shared_expert_gate_weights=weights["shared_expert_gate_weights"].contiguous(),
         expert_gate_up_proj_weights=expert_gate_up,
         expert_down_proj_weights=expert_down,
@@ -145,40 +200,13 @@ def _build_globs_for_prefill_from_weights(
         lm_head_weights=weights["lm_head_weights"].contiguous(),
         rope_cos=weights["rope_cos"].contiguous(),
         rope_sin=weights["rope_sin"].contiguous(),
-        hidden_states=buf(hidden_size),
-        q_post_rope=buf(nheads * head_dim),
-        attn_out=buf(nheads * head_dim),
-        attn_out_intermediates=buf32([nheads, num_partials, head_dim]),
-        attn_lse_intermediates=buf32([nheads, num_partials]),
-        normed_hidden_states=buf(hidden_size),
-        shared_expert_silu_out=buf(shared_expert_intermediate_size),
-        shared_out=buf(hidden_size),
-        routed_out=buf(hidden_size),
-        routed_out_f32=buf32(hidden_size),
-        routed_silu_buffer=buf(
-            (num_experts_per_tok, QwenMoeConfig.moe_intermediate_size)
-        ),
-        expert_indices=torch.zeros(
-            num_experts_per_tok, device=device, dtype=torch.int64
-        ),
-        expert_weights=buf32(num_experts_per_tok),
-        silu_out=buf(QwenMoeConfig.moe_intermediate_size),
-        logits=buf(vocab_size),
-        barriers=torch.zeros(
-            (nlayers, n_opcode_slots, QwenMoeConfig.barrier_slots),
-            dtype=torch.int32,
-            device=device,
-        ),
-        hidden_states_seq=torch.zeros(
-            (prompt_len, hidden_size), device=device, dtype=dtype
-        ),
-        prefill_q_seq=torch.zeros(
-            (prompt_len, nheads, head_dim), device=device, dtype=torch.float32
-        ),
-        attn_out_seq=torch.zeros(
-            (prompt_len, nheads * head_dim), device=device, dtype=torch.float32
-        ),
+        **buffers,
     )
+
+    # Verify decode-required buffers are allocated before returning.
+    if batch_size > 1:
+        globs.validate_padded_storage()
+        return globs
     for name in DECODE_ALLOCATED_FIELDS:
         if getattr(globs, name) is None:
             raise RuntimeError(f"fused prefill left Globals.{name} unallocated")
@@ -197,8 +225,9 @@ def run_fused_prefill(
     trace_memory: bool = False,
 ) -> PrefillOutput:
     """
-    Run prefill with fused ops only (no HF forward). Prefer loading weights from disk;
-    only load full HF model when no disk path available. Builds globs with KV length
+    Run prefill with fused PyTorch operations only, without an official framework
+    forward pass. Prefer disk weights and instantiate the full Hugging Face model
+    only when no disk path is available. Build Globals with KV length
     = prompt_len + max_new_tokens and seq buffers length = prompt_len.
     """
     from qimeng_megakernel.models.LLM.prefill import (
@@ -224,10 +253,10 @@ def run_fused_prefill(
 
     disk_path = _resolve_to_disk_path(config.model)
     if tokenizer is None:
-        from transformers import AutoTokenizer
         load_path = disk_path if disk_path is not None else config.model
-        kw = {"local_files_only": True} if disk_path is not None else {}
-        tokenizer = AutoTokenizer.from_pretrained(load_path, **kw)
+        tokenizer = cuda_prefill.load_or_get_tokenizer(
+            load_path, local_files_only=disk_path is not None
+        )
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
@@ -247,16 +276,19 @@ def run_fused_prefill(
         _trace_memory("after tokenize", device)
 
     batch_size, prompt_len = input_ids.shape[0], input_ids.shape[1]
-    if batch_size != 1:
-        raise NotImplementedError("fused prefill only supports batch size 1")
+    if not 1 <= batch_size <= 16:
+        raise ValueError(f"A100 Qwen MoE prefill requires 1 to 16 rows, got {batch_size}")
 
     dtype = _dtype_from_str(config.torch_dtype)
     if dtype == "auto":
         dtype = torch.bfloat16
 
     if disk_path is not None and _can_load_from_disk(disk_path):
-        config_dict, weights = qwen_load_weights.load_qwen_moe_weights_from_disk(
-            disk_path, device=device, dtype=dtype
+        config_dict, weights = cuda_prefill.load_or_get_disk_weights(
+            qwen_load_weights.load_qwen_moe_weights_from_disk,
+            disk_path,
+            device=device,
+            dtype=dtype,
         )
     else:
         model = get_or_load_hf_model(
@@ -301,7 +333,8 @@ def run_fused_prefill(
         )
 
     globs = _build_globs_for_prefill_from_weights(
-        weights, config_dict, prompt_len, device, dtype, max_new_tokens=max_new_tokens
+        weights, config_dict, prompt_len, device, dtype, max_new_tokens=max_new_tokens,
+        batch_size=batch_size,
     )
     globs.embed_tokens = weights["embed_tokens"]
     globs.hidden_states_seq.copy_(
@@ -313,20 +346,60 @@ def run_fused_prefill(
     if trace_memory:
         _trace_memory("after build globs + embed", device)
 
-    for layer_idx in range(QwenMoeConfig.num_hidden_layers):
-        fused_layer.run_fused_prefill_layer(globs, layer_idx, prompt_len)
+    prompt_lens = attention_mask.sum(dim=-1)
+    if cuda_prefill.can_use_moe_cuda_prefill(globs, device, head_dim=QwenMoeConfig.head_dim):
+        cuda_prefill.run_moe_cuda_prefill(
+            globs,
+            prompt_lens,
+            top_k=QwenMoeConfig.num_experts_per_tok,
+            norm_topk_prob=bool(getattr(QwenMoeConfig, "norm_topk_prob", False)),
+            rms_norm_eps=QwenMoeConfig.rms_norm_eps,
+        )
+    elif batch_size == 1:
+        for layer_idx in range(QwenMoeConfig.num_hidden_layers):
+            fused_layer.run_fused_prefill_layer(globs, layer_idx, prompt_len)
 
-    globs.hidden_states.copy_(
-        globs.hidden_states_seq[prompt_len - 1].to(globs.hidden_states.dtype)
-    )
-    fused_ops.fused_rms_lmhead_gemv(globs)
+        globs.hidden_states.copy_(
+            globs.hidden_states_seq[prompt_len - 1].to(globs.hidden_states.dtype)
+        )
+        fused_ops.fused_rms_lmhead_gemv(globs)
+    else:
+        # The reference processes each right-padded prompt at its true length.
+        for row, length in enumerate(prompt_lens.tolist()):
+            state = globs.single_row(row)
+            state.prefill_q_seq = torch.empty(
+                (length, QwenMoeConfig.num_attention_heads, QwenMoeConfig.head_dim),
+                dtype=torch.float32, device=device,
+            )
+            state.attn_out_seq = torch.empty(
+                (length, QwenMoeConfig.hidden_size), dtype=torch.float32, device=device,
+            )
+            for layer_idx in range(QwenMoeConfig.num_hidden_layers):
+                fused_layer.run_fused_prefill_layer(state, layer_idx, length)
+            fused_ops.fused_rms_lmhead_gemv(state)
+        for decode_cache, primary in (
+            (globs.k_cache_decode, globs.k_cache), (globs.v_cache_decode, globs.v_cache),
+        ):
+            decode_cache[:, :batch_size, :, :prompt_len].copy_(
+                primary[:, :, :prompt_len].transpose(2, 3)
+            )
 
     if trace_memory:
         _trace_memory("after prefill layers + lm_head", device)
 
-    logits = globs.logits.unsqueeze(0).unsqueeze(0)
-    prompt_lens = attention_mask.sum(dim=-1)
-    first_gen_token = torch.argmax(globs.logits, dim=-1).unsqueeze(0).unsqueeze(-1)
+    if batch_size == 1:
+        logits = globs.logits.unsqueeze(0).unsqueeze(0)
+        first_gen_token = torch.argmax(globs.logits, dim=-1).unsqueeze(0).unsqueeze(-1)
+    else:
+        globs.position_ids = prompt_lens.to(torch.long).clone()
+        globs.position_id = int(globs.position_ids.max().item())
+        globs.kv_lengths = globs.position_ids + 1
+        globs.active_mask = torch.ones(batch_size, dtype=torch.bool, device=device)
+        globs.eos_reached = torch.zeros_like(globs.active_mask)
+        globs.last_generated_tokens = torch.zeros_like(globs.position_ids)
+        globs.eos_token_id = tokenizer.eos_token_id
+        logits = globs.logits.unsqueeze(1)
+        first_gen_token = torch.argmax(globs.logits, dim=-1, keepdim=True)
     pos_id_token_1 = prompt_lens.to(dtype=torch.long).unsqueeze(1)
     kv_seq_len_before = prompt_lens.to(dtype=torch.long)
     kv_seq_len_after = kv_seq_len_before + 1

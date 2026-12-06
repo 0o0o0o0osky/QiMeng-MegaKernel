@@ -1,5 +1,5 @@
-# A100 (Ampere) decode preprocess — CUTLASS/CuTe kernel path.
-# KV cache and attention buffer layout follow the A100 kernel (no ThunderKittens 4D convention).
+# A100 (Ampere) decode preprocess (SM80).
+# KV cache and attention buffer layout follow the 5D A100 kernel convention.
 from __future__ import annotations
 from typing import Any
 import torch

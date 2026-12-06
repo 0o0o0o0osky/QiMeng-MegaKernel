@@ -1,17 +1,24 @@
 #pragma once
 
-#include <cstdint>
+namespace llama_mb {
 
-namespace megakernel {
-    struct LlamaConfig {
-        static constexpr int32_t NUM_LAYERS = 16;
-        static constexpr int32_t HIDDEN_DIM = 2048;
-        static constexpr int32_t INTERM_DIM = 8192;
-        static constexpr int32_t HEAD_DIM = 64;
-        static constexpr int32_t NUM_Q_HEADS = 32;
-        static constexpr int32_t NUM_KV_HEADS = 8;
-        static constexpr int32_t NUM_HEADS = NUM_Q_HEADS + NUM_KV_HEADS * 2;
-        static constexpr int32_t QKV_OUT_DIM = NUM_HEADS * HEAD_DIM;
-        static constexpr int32_t VOCAB_SIZE = 128256;
-    };
-}
+static constexpr int NUM_LAYERS = 16;
+static constexpr int HIDDEN_DIM = 2048;
+static constexpr int INTERMEDIATE_DIM = 8192;
+static constexpr int HEAD_DIM = 64;
+static constexpr int NUM_Q_HEADS = 32;
+static constexpr int NUM_KV_HEADS = 8;
+static constexpr int GQA_RATIO = NUM_Q_HEADS / NUM_KV_HEADS;
+static constexpr int QKV_OUT_DIM =
+    (NUM_Q_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM;
+static constexpr int VOCAB_SIZE = 128256;
+
+static constexpr int BATCH_CAPACITY = 16;
+static constexpr int A100_SM_COUNT = 108;
+static constexpr int DOWN_SPLIT_K = 4;  // Physical scratch shape in the launch ABI.
+
+static_assert(GQA_RATIO == 4);
+static_assert(HIDDEN_DIM % 16 == 0 && QKV_OUT_DIM % 16 == 0);
+static_assert(INTERMEDIATE_DIM % 16 == 0 && VOCAB_SIZE % 16 == 0);
+
+}  // namespace llama_mb

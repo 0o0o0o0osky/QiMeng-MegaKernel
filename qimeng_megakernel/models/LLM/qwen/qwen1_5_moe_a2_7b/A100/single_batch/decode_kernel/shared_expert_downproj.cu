@@ -1,206 +1,97 @@
-// Qwen1.5-MoE A100: shared expert DownProj (opcode 11), split-K with
-// deterministic BF16 accumulation order.
-#include "globals.cuh"
-#include "qwen_moe_config.cuh"
-#include "kernel_config.cuh"
-#include "instruction_list.cuh"
-#include "utils.cuh"
+#pragma once
 
-#include <cute/tensor.hpp>
-#include <cute/arch/copy_sm80.hpp>
+#include "include/barrier.cuh"
+#include "include/gemv/sm80_gemv.cuh"
 
-namespace megakernel {
+// ============================================================================
+// Opcode 11 — SharedExpert_DownProj (K = 1408 split-K slice -> FP32 partials)
+//   ins = [11, layer, tile_M(0), start_blk, end_blk, split_k_idx,
+//          tile_M_gran(1), tile_N_gran(16), split_k_gran(1408)]
+// ============================================================================
 
-using namespace cute;
+namespace qwen_moe {
 
-namespace {
-constexpr int DP_TileM = 16;
-constexpr int DP_TileK = QwenMoeConfig::SPLIT_K_GRANULARITY_SHARED;  // 1408
-constexpr int DP_HiddenDim = QwenMoeConfig::HIDDEN_DIM;
-constexpr int DP_IntermDim = QwenMoeConfig::INTERM_DIM;
-constexpr int DP_NumWarps = KernelConfig::NUM_WARPS;
-}
+template <class Config, class Step>
+struct SharedDownProjOp {
+    static constexpr int opcode = SharedDownProj;
+    static constexpr bool publishes_barrier = false;
 
-struct SharedDownProjSmem {
-    alignas(128) bfloat16_t activation[DP_TileK];
-    alignas(128) bfloat16_t weight_stage_0[DP_TileM * DP_TileK];
-    alignas(128) bfloat16_t weight_stage_1[DP_TileM * DP_TileK];
-    alignas(128) float gemv_output[DP_TileM];
-    alignas(128) float reduction_workspace[DP_NumWarps];
-};
+    static constexpr int kStageBytes = kTile * kSplitKShared * int(sizeof(bf16));  // 45056 B
 
-__device__ __forceinline__ void shared_expert_downproj(
-    QwenGlobals& g,
-    SmemLayout&   smem
-) {
-    SharedDownProjSmem& s = *reinterpret_cast<SharedDownProjSmem*>(smem.main_workspace);
-
-    struct ParsedInstruction {
-        int layer_idx;
-        int tile_M_idx;
-        int tile_N_start_idx;
-        int tile_N_end_idx;
-        int split_K_idx;
-        int tile_M_granularity;
-        int tile_N_granularity;
-        int split_K_granularity;
-        int num_blocks;
-
-        __device__ __forceinline__ ParsedInstruction(const int32_t* smem_inst) {
-            layer_idx           = smem_inst[1];
-            tile_M_idx          = smem_inst[2];
-            tile_N_start_idx    = smem_inst[3];
-            tile_N_end_idx      = smem_inst[4];
-            split_K_idx         = smem_inst[5];
-            tile_M_granularity = smem_inst[6];
-            tile_N_granularity = smem_inst[7];
-            split_K_granularity = smem_inst[8];
-            num_blocks          = tile_N_end_idx - tile_N_start_idx;
-        }
+    struct alignas(128) scratchpad {
+        alignas(128) unsigned char stages[2 * kStageBytes];
+        alignas(128) bf16 x_smem[kSplitKShared];
     };
 
-    ParsedInstruction inst(smem.instruction);
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+        using Loader = gemv::CpAsyncTiles<kStageBytes, 2, Config::NUM_THREADS>;
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
 
-    if (inst.num_blocks == 0) return;
+        // Slot 1: Parse + bounds validation
+        const int layer = ins[1];
+        const int start_blk = ins[3];
+        const int end_blk = ins[4];
+        const int split_k = ins[5];
+        if (unsigned(layer) >= unsigned(kLayers) || ins[2] != 0 ||
+            start_blk < 0 || end_blk < start_blk || end_blk > kHiddenBlocks ||
+            unsigned(split_k) >= unsigned(kSharedSplitK)) {
+            asm volatile("trap;");
+        }
 
-    int tid = threadIdx.x;
+        const int num_tiles = end_blk - start_blk;
+        const int k_offset = split_k * kSplitKShared;
+        const bf16 *weights =
+            g.shared_expert_down_proj_weights.ptr(0, layer, start_blk * kTile, k_offset);
 
-    {
-        constexpr int wait_opcode_row = OPCODE_SHARED_UPGATE_SILU - 1;  // 9
-        auto t_barriers = g.get_barrier();
-        const int32_t* bar = &t_barriers(inst.layer_idx, wait_opcode_row, 0);
-        barrier_wait(bar, QwenMoeConfig::NUM_SHARED_UPGATE_TILES);
-    }
-    __syncthreads();
+        // Slot 2: Dual-stage pre-wait strided cp.async load + wait for shared UpGate
+        if (num_tiles > 0) {
+            Loader::load_strided_rows(sp.stages, 0, weights, kTile, kSplitKShared,
+                                      kSharedIntermediate);
+        }
+        if (num_tiles > 1) {
+            Loader::load_strided_rows(
+                sp.stages, 1, weights + size_t(kTile) * kSharedIntermediate,
+                kTile, kSplitKShared, kSharedIntermediate);
+        }
+        megakernel::await_count(counter(g, layer, SharedUpGate, 0), kSharedUpGateBlocks);
 
-    constexpr int K_chunks = DP_TileK * sizeof(bfloat16_t) / 16;
-    auto t_g_silu_out = g.get_shared_expert_silu_out();
-    bfloat16_t* s_input = s.activation;
-    {
-        long input_offset = inst.split_K_idx * inst.split_K_granularity;
-        const bfloat16_t* g_input_ptr = t_g_silu_out.data().get() + input_offset;
-        auto t_g = make_tensor(
-            make_gmem_ptr(reinterpret_cast<const uint128_t*>(g_input_ptr)),
-            make_shape(Int<K_chunks>{}),
-            LayoutRight{}
-        );
-        auto t_s = make_tensor(
-            make_smem_ptr(reinterpret_cast<uint128_t*>(s_input)),
-            make_shape(Int<K_chunks>{}),
-            LayoutRight{}
-        );
-        load_tile_async(t_g, t_s);
-    }
-    cp_async_fence();
-    cp_async_wait<0>();
-    __syncthreads();
+        // Slot 3: Stage this split-K activation slice (1408 bf16) into SMEM
+        gemv::load_x_to_smem<kSplitKShared>(sp.x_smem, g.shared_expert_silu_out.raw_ptr + k_offset);
 
-    auto g_layer_weight = g.get_shared_expert_down_proj_weight()(inst.layer_idx, _, _);
-    long col_start = inst.split_K_idx * inst.split_K_granularity;
+        // Slot 4 & 5: Double-buffered cp.async GEMV -> disjoint FP32 partial slice
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        float *out_row = g.shared_out_partials.ptr(0, 0, split_k, 0);
 
-    float* s_gemv_out = s.gemv_output;
-    float* s_reduce_workspace = s.reduction_workspace;
+        for (int tile = 0; tile < num_tiles; ++tile) {
+            const int stage = tile & 1;
 
-    if (inst.num_blocks > 0) {
-        int global_block_idx = inst.tile_N_start_idx;
-        long row_start = global_block_idx * inst.tile_N_granularity;
-        for (int row = 0; row < DP_TileM; ++row) {
-            if (row_start + row < DP_HiddenDim) {
-                auto t_g_row = make_tensor(
-                    make_gmem_ptr(reinterpret_cast<const uint128_t*>(&g_layer_weight(row_start + row, col_start))),
-                    make_shape(Int<K_chunks>{}),
-                    LayoutRight{}
-                );
-                auto t_s_row = make_tensor(
-                    make_smem_ptr(reinterpret_cast<uint128_t*>(&s.weight_stage_0[row * DP_TileK])),
-                    make_shape(Int<K_chunks>{}),
-                    LayoutRight{}
-                );
-                load_tile_async(t_g_row, t_s_row);
+            if (tile + 1 < num_tiles) {
+                Loader::template wait_pending<1>();
+            } else {
+                Loader::wait_all();
+            }
+            const bf16 *tile_w = Loader::stage_ptr(sp.stages, stage);
+            const float val =
+                gemv::dot_smem<kSplitKShared>(tile_w + size_t(warp) * kSplitKShared, sp.x_smem);
+            if (lane == 0) {
+                out_row[(start_blk + tile) * kTile + warp] = val;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                megakernel::publish_count_lane(
+                    counter(g, layer, SharedDownProj, start_blk + tile), 1);
+            }
+            if (tile + 2 < num_tiles) {
+                Loader::load_strided_rows(
+                    sp.stages, stage,
+                    weights + size_t(tile + 2) * kTile * kSharedIntermediate,
+                    kTile, kSplitKShared, kSharedIntermediate);
             }
         }
-        cp_async_fence();
+        return 0;
     }
+};
 
-    int total_blocks = inst.num_blocks;
-    for (int i = 0; i < total_blocks; ++i) {
-        int stage_curr = i % 2;
-        int stage_next = (i + 1) % 2;
-        int global_block_idx = inst.tile_N_start_idx + i;
-        long row_start = global_block_idx * inst.tile_N_granularity;
-
-        if (i + 1 < total_blocks) {
-            int next_global_block_idx = inst.tile_N_start_idx + (i + 1);
-            long next_row_start = next_global_block_idx * inst.tile_N_granularity;
-            bfloat16_t* s_dst = (stage_next == 0) ? s.weight_stage_0 : s.weight_stage_1;
-            for (int row = 0; row < DP_TileM; ++row) {
-                if (next_row_start + row < DP_HiddenDim) {
-                    auto t_g_row = make_tensor(
-                        make_gmem_ptr(reinterpret_cast<const uint128_t*>(&g_layer_weight(next_row_start + row, col_start))),
-                        make_shape(Int<K_chunks>{}),
-                        LayoutRight{}
-                    );
-                    auto t_s_row = make_tensor(
-                        make_smem_ptr(reinterpret_cast<uint128_t*>(&s_dst[row * DP_TileK])),
-                        make_shape(Int<K_chunks>{}),
-                        LayoutRight{}
-                    );
-                    load_tile_async(t_g_row, t_s_row);
-                }
-            }
-            cp_async_fence();
-        }
-
-        if (i + 1 < total_blocks) {
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
-        }
-        __syncthreads();
-
-        bfloat16_t* s_weight_curr = (stage_curr == 0) ? s.weight_stage_0 : s.weight_stage_1;
-
-        auto t_s_input = make_tensor(make_smem_ptr(s_input), make_shape(Int<DP_TileK>{}), LayoutRight{});
-        auto t_s_weight = make_tensor(make_smem_ptr(s_weight_curr), make_shape(Int<DP_TileM>{}, Int<DP_TileK>{}), LayoutRight{});
-        auto t_s_reduce = make_tensor(make_smem_ptr(s_reduce_workspace), make_shape(Int<DP_NumWarps>{}), LayoutRight{});
-        auto t_s_output = make_tensor(make_smem_ptr(s_gemv_out), make_shape(Int<DP_TileM>{}), LayoutRight{});
-
-        compute_gemv_tile<DP_NumWarps, DP_TileM, DP_TileK>(t_s_input, t_s_weight, t_s_reduce, t_s_output);
-        __syncthreads();
-
-        // The same barrier slot is both the split-order state and the final
-        // completion count. This preserves the PyVM stage boundary exactly:
-        // shared_out is rounded to BF16 after split 0, 1, 2, then 3.
-        auto t_barriers = g.get_barrier();
-        if (inst.split_K_idx > 0) {
-            barrier_wait(
-                &t_barriers(inst.layer_idx, OPCODE_SHARED_DOWNPROJ - 1, global_block_idx),
-                inst.split_K_idx
-            );
-        }
-        __syncthreads();
-
-        auto t_g_shared_out = g.get_shared_out();
-        if (tid < DP_TileM) {
-            int global_row = row_start + tid;
-            if (global_row < DP_HiddenDim) {
-                float gemv_val = s_gemv_out[tid];
-                t_g_shared_out(global_row) = bfloat16_t(
-                    float(t_g_shared_out(global_row)) + gemv_val
-                );
-            }
-        }
-
-        __syncthreads();
-
-        // Per-tile barrier: slot = global_block_idx, counts split-K segments landed on this tile.
-        // Opcode 14 waits for the shared-downproj row to reach NUM_DOWNPROJ_SPLIT_K_SHARED.
-        if (tid == 0) {
-            barrier_publish(
-                &t_barriers(inst.layer_idx, OPCODE_SHARED_DOWNPROJ - 1, global_block_idx), 1
-            );
-        }
-    }
-}
-
-}  // namespace megakernel
+}  // namespace qwen_moe

@@ -1,36 +1,32 @@
 from qimeng_megakernel.models.instruction import Instruction
 from dataclasses import dataclass
 
-# Granularity constants: single source of truth for instruction_defs and scheduler arithmetic.
+# Granularity constants shared by instruction_defs and scheduler arithmetic.
 TILE_M_GRANULARITY = 1
 TILE_N_GRANULARITY = 16
-SPLIT_K_GRANULARITY = 2048
-NUM_DOWNPROJ_SPLIT_K = 8192 // SPLIT_K_GRANULARITY
-DOWNPROJ_BARRIER_COUNT = (
-    2048 // TILE_N_GRANULARITY
-) * NUM_DOWNPROJ_SPLIT_K
+DOWNPROJ_TILE_N_GRANULARITY = 4
+# Each UpGate barrier slot publishes one contiguous span of silu_out.
+# Keep the bucket size in sync with decode_kernel/globals.cuh.
+UPGATE_SIGNAL_BUCKET_SIZE = 2048
+UPGATE_BLOCKS_PER_SIGNAL_BUCKET = UPGATE_SIGNAL_BUCKET_SIZE // TILE_N_GRANULARITY
+DOWNPROJ_BARRIER_COUNT = 2048 // DOWNPROJ_TILE_N_GRANULARITY
+assert UPGATE_SIGNAL_BUCKET_SIZE % TILE_N_GRANULARITY == 0
+assert 2048 % DOWNPROJ_TILE_N_GRANULARITY == 0
 
-# UpGate publishes exactly the slice consumed by one DownProj split-K
-# instruction.  The slot is the split-K index; the count is the number of
-# 16-element UpGate output blocks in that slice.
-assert SPLIT_K_GRANULARITY % TILE_N_GRANULARITY == 0
-UPGATE_BLOCKS_PER_SIGNAL_BUCKET = (
-    SPLIT_K_GRANULARITY // TILE_N_GRANULARITY
-)
-assert NUM_DOWNPROJ_SPLIT_K == 4
-assert DOWNPROJ_BARRIER_COUNT == 512
-
+# Opcode-to-barrier-row mapping matching decode_kernel/instruction_list.cuh::BARRIER_ROW. Only the
+# seven opcodes in this instruction layout may be mapped; keeping the bounds here
+# prevents an invalid opcode from silently indexing an unrelated barrier row.
 FIRST_OPCODE = 1
 LAST_OPCODE = 7
 
 
 def BARRIER_ROW(opcode: int) -> int:
-    """Map a non-padding opcode to its zero-based barrier row."""
     if type(opcode) is not int:
         raise TypeError(f"opcode must be int, got {type(opcode).__name__}")
     if not FIRST_OPCODE <= opcode <= LAST_OPCODE:
         raise ValueError(
-            f"opcode must be in [{FIRST_OPCODE}, {LAST_OPCODE}], got {opcode}"
+            f"opcode {opcode} is outside the opcode range "
+            f"[{FIRST_OPCODE}, {LAST_OPCODE}]"
         )
     return opcode - FIRST_OPCODE
 
@@ -136,21 +132,14 @@ class RMS_UpGateProj_GEMV_SiLU(Instruction):
 
 @dataclass
 class DownProj_GEMV_Residual(Instruction):
-    """
-    DownProj split-K GEMV with an in-place BF16 residual update.
+    """One output tile, an FP32 Full-K dot product, and one BF16 residual write."""
 
-    Split ``b`` consumes only UpGate signal bucket ``b``.  The scheduler,
-    Python VM, and CUDA kernel must therefore use ``split_K_idx`` as the
-    barrier slot and ``UPGATE_BLOCKS_PER_SIGNAL_BUCKET`` as its expected count.
-    """
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
     tile_N_end_idx: int
-    split_K_idx: int
     tile_M_granularity: int = TILE_M_GRANULARITY
-    tile_N_granularity: int = TILE_N_GRANULARITY
-    split_K_granularity: int = SPLIT_K_GRANULARITY
+    tile_N_granularity: int = DOWNPROJ_TILE_N_GRANULARITY
 
     @classmethod
     def opcode(cls) -> int:

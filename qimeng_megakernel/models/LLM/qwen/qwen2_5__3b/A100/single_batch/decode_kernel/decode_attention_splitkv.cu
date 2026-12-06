@@ -1,397 +1,323 @@
-#include "globals.cuh"
-#include "qwen_config.cuh"
-#include "kernel_config.cuh"
-#include "instruction_list.cuh"
-#include "utils.cuh"
+#pragma once
 
-#include <cute/tensor.hpp>
-#include <cute/arch/copy_sm80.hpp>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
 
-namespace megakernel {
+#include "include/attention/attention_state.cuh"
 
-using namespace cute;
+// ============================================================================
+// decode_attention_splitkv.cu: 16-warp Tensor Core (mma.sync.m16n8k16)
+// Dynamic SplitKV decode attention partial op for Qwen2.5-3B A100 (GQA ratio = 8,
+// 1/4/8/16/24 cutovers, P=1 direct BF16 store, zero PV SMEM reduction).
+// ============================================================================
 
-constexpr int kBlockSize = 16;
-constexpr int kHeadDim = QwenConfig::HEAD_DIM;
-constexpr int kGqaGroup =
-    QwenConfig::NUM_Q_HEADS / QwenConfig::NUM_KV_HEADS;
-constexpr int kGroupWarps =
-    DecodeScheduleConfig::ATTENTION_GROUP_WARPS;
-constexpr int kTokensPerWarp =
-    (kBlockSize + kGroupWarps - 1) / kGroupWarps;
-constexpr int kActiveWarps = kGqaGroup * kGroupWarps;
-constexpr int kHeadValuesPerLane =
-    kHeadDim / KernelConfig::WARP_SIZE;
-constexpr int kReduceDim = kHeadDim + 2;
+namespace qwen25 {
 
-static_assert(QwenConfig::NUM_Q_HEADS % QwenConfig::NUM_KV_HEADS == 0);
-static_assert(kGroupWarps > 0 && kGroupWarps <= kBlockSize,
-              "SplitKV needs between one warp and one warp per tile token");
-static_assert(kActiveWarps <= KernelConfig::NUM_WARPS,
-              "GQA attention warp groups exceed the CTA warp budget");
-static_assert(kHeadDim % KernelConfig::WARP_SIZE == 0,
-              "each lane must own an integral number of head values");
-static_assert(kHeadDim % 8 == 0,
-              "K/V cp.async vectors require eight bf16 values");
-static_assert(
-    DecodeScheduleConfig::ATTENTION_REDUCTION_WORKSPACE_CAPACITY <=
-        DecodeScheduleConfig::ATTENTION_REDUCTION_LIST_CAPACITY,
-    "every emitted SplitKV partial must fit the paired reduction instruction");
+template <class Config, class Step>
+struct DecodeAttentionSplitKvOp {
+    static constexpr int opcode = Attention;
+    static constexpr bool publishes_barrier = false;
 
-// Shared memory layout for attention splitkv operation
-// Use manual pointer arithmetic to overlay Q vectors and reduction workspace on KV tiles
-// since they're used at different stages
-struct AttnSplitKVSmem {
-    alignas(128) bfloat16_t k_tiles[2][kBlockSize * kHeadDim];
-    alignas(128) bfloat16_t v_tiles[2][kBlockSize * kHeadDim];
-    alignas(128) float q_vectors[kGqaGroup * kHeadDim];
-    alignas(128) float reduce_workspace[kGqaGroup * kGroupWarps * kReduceDim];
+    static constexpr int kTileTokens = attention::kScoreTile;
+    static constexpr int kCacheRows = attention::kCacheRows;
+    static constexpr int kGroup = attention::kGroup;
+    static constexpr int kFeatures = attention::kFeatures;
+    static constexpr int kCacheStride = kGroup + 1;       // 272B/row -> zero SMEM bank conflicts.
+    static constexpr int kScoreStride = kTileTokens + 4;  // Avoid SMEM bank conflicts.
+
+    static_assert(kHeadDim == 128 && kQueriesPerKV == 8);
+    static_assert(kCacheRows == kTileTokens && kTileTokens == Config::NUM_WARPS * 16);
+    static_assert(Config::NUM_WARPS * 8 == kHeadDim);
+
+    struct alignas(128) scratchpad {
+        alignas(128) uint4 kv_cache[2][kCacheRows][kCacheStride];
+        alignas(16) uint4 q_smem[kQueriesPerKV][kGroup];
+        alignas(16) float score[kQueriesPerKV][kScoreStride];
+        alignas(16) bf16 p_bf16[kQueriesPerKV][kTileTokens];
+        alignas(16) float running_max[kQueriesPerKV];
+        alignas(16) float running_sum[kQueriesPerKV];
+        alignas(16) float rescale[kQueriesPerKV];
+    };
+
+    static_assert(sizeof(scratchpad) <= size_t(Config::DYNAMIC_SHARED_MEMORY),
+                  "DecodeAttentionSplitKvOp scratchpad exceeds DYNAMIC_SHARED_MEMORY budget");
+
+    static __device__ __forceinline__ void mma_m16n8k16_bf16(
+            float4 &d, const uint4 &a, const uint2 &b) {
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+            : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
+    }
+
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+        using namespace attention;
+
+        // Slot 1: Parse + in-GPU dynamic SplitKV fanout selection
+        const int layer = ins[1];
+        const int kv_head = ins[2];
+        const int capacity = ins[3];
+        const int part = ins[4];
+        if (unsigned(layer) >= unsigned(kLayers) ||
+            unsigned(kv_head) >= unsigned(kKVHeads) ||
+            capacity <= 0 || capacity > kMaxPartials ||
+            unsigned(part) >= unsigned(capacity)) {
+            asm volatile("trap;");
+        }
+
+        const int kv_len = g.pos_id + 1;
+        const int parts = min(capacity, select_num_partials(kv_len));
+        if (part >= parts) {
+            return 0;
+        }
+
+        const int q_head_base = kv_head * kQueriesPerKV;
+        const int total_blocks = (kv_len + kContextBlock - 1) / kContextBlock;
+        const int blocks_per_part = (total_blocks + parts - 1) / parts;
+        const int begin = part * blocks_per_part * kContextBlock;
+        const int end = min(begin + blocks_per_part * kContextBlock, kv_len);
+
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int lse_cols = g.attn_lse_intermediates.cols();
+
+        // Handle empty tail partitions (write additive identities: O=0, LSE=-inf).
+        if (begin >= end) {
+            sm80_attn::write_empty_partial<kHeadDim, kQueriesPerKV, Config::NUM_THREADS>(
+                g.attn_out_intermediates.raw_ptr, g.attn_lse_intermediates.raw_ptr,
+                lse_cols, q_head_base, part);
+            __syncthreads();
+            if (tid < kQueriesPerKV) {
+                megakernel::publish_count_lane(
+                    g.counter(layer, BARRIER_ROW(opcode), q_head_base + tid), 1);
+            }
+            return 0;
+        }
+
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
+
+        // Slot 2: Preload immutable historical KV rows via cp.async.cg while
+        // awaiting current-token Q, K, V barriers in parallel across 10 lanes.
+        const size_t kv_base_offset = g.k_cache.offset(layer, 0, kv_head, 0);
+        const size_t kv_tok_stride = g.k_cache.stride(1);
+        const int preload_rows = sm80_attn::preload_kv_history<
+            kHeadDim, kCacheRows, kCacheStride, Config::NUM_THREADS>(
+            sp.kv_cache[0], sp.kv_cache[1],
+            g.k_cache.raw_ptr + kv_base_offset + size_t(begin) * kv_tok_stride,
+            g.v_cache.raw_ptr + kv_base_offset + size_t(begin) * kv_tok_stride,
+            kv_tok_stride, begin, end, g.pos_id);
+
+        if (tid < kQueriesPerKV) {
+            megakernel::acquire_count(
+                g.counter(layer, BARRIER_ROW(Qkv), q_head_base + tid), kQkvBlocksPerHead);
+        } else if (tid == kQueriesPerKV) {
+            megakernel::acquire_count(
+                g.counter(layer, BARRIER_ROW(Qkv), kQueryHeads + kv_head), kQkvBlocksPerHead);
+        } else if (tid == kQueriesPerKV + 1) {
+            megakernel::acquire_count(
+                g.counter(layer, BARRIER_ROW(Qkv), kQueryHeads + kKVHeads + kv_head),
+                kQkvBlocksPerHead);
+        }
+        if (preload_rows > 0) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
+
+        // Slot 3: Materialize current token K/V into SMEM cache if in tile 0,
+        // and load all 8 GQA query heads into SMEM.
+        if (g.pos_id >= begin && g.pos_id < min(end, begin + kCacheRows) && tid < kGroup) {
+            const int local_t = g.pos_id - begin;
+            const size_t cur_off = kv_base_offset + size_t(g.pos_id) * kv_tok_stride +
+                                   tid * kFeatures;
+            sp.kv_cache[0][local_t][tid] =
+                *reinterpret_cast<const uint4 *>(g.k_cache.raw_ptr + cur_off);
+            sp.kv_cache[1][local_t][tid] =
+                *reinterpret_cast<const uint4 *>(g.v_cache.raw_ptr + cur_off);
+        }
+        if (tid < kQueriesPerKV * kGroup) {
+            const int h = tid / kGroup;
+            const int gl = tid % kGroup;
+            sp.q_smem[h][gl] = *reinterpret_cast<const uint4 *>(
+                g.q_post_rope.raw_ptr + (q_head_base + h) * kHeadDim + gl * kFeatures);
+        }
+        if (tid < kQueriesPerKV) {
+            sp.running_max[tid] = -CUDART_INF_F;
+            sp.running_sum[tid] = 0.0f;
+        }
+        __syncthreads();
+
+        // Slot 4: 16-warp Tensor Core HMMA online-softmax streaming over [begin, end).
+        const float scale_log2 = g.attn_scale * kLog2E;
+        const int grp = lane >> 2;       // 0..7
+        const int col_pair = lane & 3;   // 0..3
+        const int qk_rbase = warp * 16;  // 16 KV tokens/warp -> 256 tokens in 1 pass
+        const int pv_cbase = warp * 8;   // 8 head_dim cols/warp -> 128 cols in 1 pass
+        const bf16 *q_row_ptr = reinterpret_cast<const bf16 *>(sp.q_smem[grp]);
+
+        float2 running_o = {0.0f, 0.0f};
+
+        for (int tile_start = begin; tile_start < end; tile_start += kTileTokens) {
+            const int tile_len = min(kTileTokens, end - tile_start);
+            const bool use_cache = (tile_start == begin);
+
+            // 4a. QK^T via mma.sync.m16n8k16 (16 warps x 16 tokens = 256 tokens in 8 MMAs).
+            if (qk_rbase < tile_len) {
+                const int r0 = min(qk_rbase + grp, tile_len - 1);
+                const int r1 = min(qk_rbase + grp + 8, tile_len - 1);
+                const bf16 *k_row0 = use_cache
+                    ? reinterpret_cast<const bf16 *>(sp.kv_cache[0][r0])
+                    : (g.k_cache.raw_ptr + kv_base_offset + size_t(tile_start + r0) * kv_tok_stride);
+                const bf16 *k_row1 = use_cache
+                    ? reinterpret_cast<const bf16 *>(sp.kv_cache[0][r1])
+                    : (g.k_cache.raw_ptr + kv_base_offset + size_t(tile_start + r1) * kv_tok_stride);
+
+                float4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+                for (int k = 0; k < kHeadDim; k += 16) {
+                    const int k0 = k + col_pair * 2;
+                    const int k1 = k0 + 8;
+                    uint4 a;
+                    a.x = *reinterpret_cast<const uint32_t *>(k_row0 + k0);
+                    a.y = *reinterpret_cast<const uint32_t *>(k_row1 + k0);
+                    a.z = *reinterpret_cast<const uint32_t *>(k_row0 + k1);
+                    a.w = *reinterpret_cast<const uint32_t *>(k_row1 + k1);
+                    uint2 b;
+                    b.x = *reinterpret_cast<const uint32_t *>(q_row_ptr + k0);
+                    b.y = *reinterpret_cast<const uint32_t *>(q_row_ptr + k1);
+                    mma_m16n8k16_bf16(acc, a, b);
+                }
+
+                const int h0 = col_pair * 2;
+                if (qk_rbase + grp < tile_len) {
+                    sp.score[h0][qk_rbase + grp] = acc.x * scale_log2;
+                    sp.score[h0 + 1][qk_rbase + grp] = acc.y * scale_log2;
+                }
+                if (qk_rbase + grp + 8 < tile_len) {
+                    sp.score[h0][qk_rbase + grp + 8] = acc.z * scale_log2;
+                    sp.score[h0 + 1][qk_rbase + grp + 8] = acc.w * scale_log2;
+                }
+            }
+            __syncthreads();
+
+            // 4b. Online softmax (1 warp per Q head across 8 heads) -> BF16 P matrix.
+            const int padded_len = (tile_len + 15) & ~15;
+            if (warp < kQueriesPerKV) {
+                float local_max = -CUDART_INF_F;
+                for (int r = lane; r < tile_len; r += 32) {
+                    local_max = fmaxf(local_max, sp.score[warp][r]);
+                }
+                const float tile_max = warp_max(local_max);
+                const float prev_max = sp.running_max[warp];
+                const float new_max = fmaxf(prev_max, tile_max);
+                const float alpha = (tile_start == begin) ? 0.0f : exp2f(prev_max - new_max);
+
+                float tile_sum = 0.0f;
+                for (int r = lane; r < padded_len; r += 32) {
+                    if (r < tile_len) {
+                        const float p = exp2f(sp.score[warp][r] - new_max);
+                        sp.p_bf16[warp][r] = __float2bfloat16_rn(p);
+                        tile_sum += p;
+                    } else {
+                        sp.p_bf16[warp][r] = __float2bfloat16_rn(0.0f);
+                    }
+                }
+                tile_sum = warp_sum(tile_sum);
+                if (lane == 0) {
+                    sp.running_max[warp] = new_max;
+                    sp.running_sum[warp] = fmaf(sp.running_sum[warp], alpha, tile_sum);
+                    sp.rescale[warp] = alpha;
+                }
+            }
+            __syncthreads();
+
+            // 4c. PV via mma.sync.m16n8k16 (16 warps x 8 cols = 128 cols, zero SMEM reduce!).
+            float4 pv_acc = {0.0f, 0.0f, 0.0f, 0.0f};
+            const int v_col = pv_cbase + grp;
+            for (int t_base = 0; t_base < padded_len; t_base += 16) {
+                const int t0 = t_base + col_pair * 2;
+                const int t1 = t0 + 8;
+                uint4 a;
+                a.x = *reinterpret_cast<const uint32_t *>(&sp.p_bf16[grp][t0]);
+                a.y = 0u;
+                a.z = *reinterpret_cast<const uint32_t *>(&sp.p_bf16[grp][t1]);
+                a.w = 0u;
+
+                const int r0 = min(t0, tile_len - 1);
+                const int r1 = min(t0 + 1, tile_len - 1);
+                const int r2 = min(t1, tile_len - 1);
+                const int r3 = min(t1 + 1, tile_len - 1);
+                bf16 v0, v1, v2, v3;
+                if (use_cache) {
+                    v0 = reinterpret_cast<const bf16 *>(sp.kv_cache[1][r0])[v_col];
+                    v1 = reinterpret_cast<const bf16 *>(sp.kv_cache[1][r1])[v_col];
+                    v2 = reinterpret_cast<const bf16 *>(sp.kv_cache[1][r2])[v_col];
+                    v3 = reinterpret_cast<const bf16 *>(sp.kv_cache[1][r3])[v_col];
+                } else {
+                    const bf16 *v_base = g.v_cache.raw_ptr + kv_base_offset + v_col;
+                    v0 = v_base[size_t(tile_start + r0) * kv_tok_stride];
+                    v1 = v_base[size_t(tile_start + r1) * kv_tok_stride];
+                    v2 = v_base[size_t(tile_start + r2) * kv_tok_stride];
+                    v3 = v_base[size_t(tile_start + r3) * kv_tok_stride];
+                }
+                const __nv_bfloat162 b0 = __halves2bfloat162(v0, v1);
+                const __nv_bfloat162 b1 = __halves2bfloat162(v2, v3);
+                uint2 b;
+                b.x = *reinterpret_cast<const uint32_t *>(&b0);
+                b.y = *reinterpret_cast<const uint32_t *>(&b1);
+                mma_m16n8k16_bf16(pv_acc, a, b);
+            }
+
+            if (tile_start == begin) {
+                running_o.x = pv_acc.x;
+                running_o.y = pv_acc.y;
+            } else {
+                const float rsc = sp.rescale[grp];
+                running_o.x = fmaf(running_o.x, rsc, pv_acc.x);
+                running_o.y = fmaf(running_o.y, rsc, pv_acc.y);
+            }
+            if (tile_start + kTileTokens < end) {
+                __syncthreads();
+            }
+        }
+
+        // Slot 5: Direct register-to-GMEM store (every lane owns 2 contiguous output cols).
+        const bool direct_terminal = (parts == 1);
+        const float denom = sp.running_sum[grp];
+        const float inv_denom = denom > 0.0f ? (1.0f / denom) : 0.0f;
+        const float o0 = running_o.x * inv_denom;
+        const float o1 = running_o.y * inv_denom;
+        const int d0 = pv_cbase + col_pair * 2;
+        if (direct_terminal) {
+            *reinterpret_cast<__nv_bfloat162 *>(
+                g.attn_out.raw_ptr + (q_head_base + grp) * kHeadDim + d0) =
+                __floats2bfloat162_rn(o0, o1);
+        } else {
+            const int slot = (q_head_base + grp) * lse_cols + part;
+            g.attn_out_intermediates.raw_ptr[size_t(slot) * kHeadDim + d0] = o0;
+            g.attn_out_intermediates.raw_ptr[size_t(slot) * kHeadDim + d0 + 1] = o1;
+            if (warp == 0 && col_pair == 0) {
+                g.attn_lse_intermediates.raw_ptr[slot] =
+                    denom > 0.0f ? (sp.running_max[grp] + log2f(denom)) : -CUDART_INF_F;
+            }
+        }
+
+        // Slot 6: Count-conserving cross-SM release publish
+        if (direct_terminal) {
+            megakernel::publish_count(
+                g.counter(layer, BARRIER_ROW(Reduction), 0), kQueriesPerKV);
+        } else {
+            __syncthreads();
+            if (tid < kQueriesPerKV) {
+                megakernel::publish_count_lane(
+                    g.counter(layer, BARRIER_ROW(opcode), q_head_base + tid), 1);
+            }
+        }
+        return 0;
+    }
 };
 
-static_assert(sizeof(AttnSplitKVSmem) <= KernelConfig::SHARED_MEMORY_SIZE,
-              "SplitKV workspace exceeds the selected Ampere CTA budget");
-
-__device__ __forceinline__ void decode_attention_splitkv(
-    QwenGlobals& g,
-    SmemLayout&   smem
-) {
-    const int encoded_layer_idx = smem.instruction[1];
-    const int encoded_kv_head_idx = smem.instruction[2];
-    const int encoded_num_partials = smem.instruction[3];
-    const int encoded_partial_idx = smem.instruction[4];
-    if (encoded_layer_idx < 0 || encoded_layer_idx >= QwenConfig::NUM_LAYERS ||
-        encoded_kv_head_idx < 0 ||
-        encoded_kv_head_idx >= QwenConfig::NUM_KV_HEADS ||
-        encoded_num_partials <= 0 ||
-        encoded_num_partials >
-            DecodeScheduleConfig::ATTENTION_REDUCTION_WORKSPACE_CAPACITY ||
-        encoded_num_partials >
-            DecodeScheduleConfig::ATTENTION_REDUCTION_LIST_CAPACITY ||
-        encoded_partial_idx < 0 || encoded_partial_idx >= encoded_num_partials) {
-        __trap();
-    }
-
-    // ========================================================================
-    // 0. Setup shared memory layout
-    // ========================================================================
-    AttnSplitKVSmem& s = *reinterpret_cast<AttnSplitKVSmem*>(smem.main_workspace);
-
-    // ========================================================================
-    // 1. Thread/Warp IDs
-    // ========================================================================
-    int tid = threadIdx.x;
-    int lane_id = tid % KernelConfig::WARP_SIZE;
-    int warp_id = tid / KernelConfig::WARP_SIZE;
-
-    int my_head_idx = warp_id / kGroupWarps;
-    int my_group_warp_idx = warp_id % kGroupWarps;
-
-    // ========================================================================
-    // 2. Instruction Parsing
-    // ========================================================================
-    struct ParsedInstruction {
-        int layer_idx, kv_head_idx, num_partials, partial_idx;
-        int kv_start, kv_len;
-
-        __device__ __forceinline__ ParsedInstruction(const int32_t* inst_ptr, uint32_t pos_id) {
-            layer_idx    = inst_ptr[1];
-            kv_head_idx  = inst_ptr[2];
-            num_partials = inst_ptr[3];
-            partial_idx  = inst_ptr[4];
-
-            int total_len = pos_id + 1;
-            int block_size = kBlockSize;
-
-            int total_blocks = (total_len + block_size - 1) / block_size;
-            int blocks_per_partial = (total_blocks + num_partials - 1) / num_partials;
-
-            int start_block = partial_idx * blocks_per_partial;
-            int end_block   = min(start_block + blocks_per_partial, total_blocks);
-
-            kv_start = start_block * block_size;
-            int end_token = min(end_block * block_size, total_len);
-
-            kv_len = max(0, end_token - kv_start);
-        }
-    };
-
-    ParsedInstruction inst(smem.instruction, g.pos_id);
-
-    // ========================================================================
-    // 3. Setup
-    // ========================================================================
-    constexpr int GQAGroup = kGqaGroup;
-    constexpr int QkvTilesPerHead = kHeadDim / kBlockSize;
-    constexpr float Log2E = 1.44269504f;
-    int q_head_start = inst.kv_head_idx * GQAGroup;
-
-    // Get KV cache tensors (5D layout: [Layers, Batch=1, Seq, Head, Dim])
-    // Slice to this layer and batch: [Seq, Head, Dim]
-    auto k_cache_layer = g.get_k_cache()(inst.layer_idx, 0, _, _, _);
-    auto v_cache_layer = g.get_v_cache()(inst.layer_idx, 0, _, _, _);
-
-    // Access pattern: k_cache_layer(seq_idx, head_idx, dim_idx)
-
-    // Empty: Q/K/V are upstream products, so no data movement may cross the wait.
-
-    // Wait for Q/K/V publications from RMS_QKV_GEMV_RoPE.
-    if (tid == 0) {
-        int wait_opcode_idx =
-            BARRIER_ROW(OPCODE_RMS_QKV_GEMV_ROPE);
-        auto barriers = g.get_barrier();
-        #pragma unroll
-        for (int i = 0; i < GQAGroup; ++i) {
-            int q_head_idx = q_head_start + i;
-            int32_t* bar = &barriers(inst.layer_idx, wait_opcode_idx, q_head_idx);
-            barrier_wait(bar, QkvTilesPerHead);
-        }
-        int32_t* bar_k = &barriers(
-            inst.layer_idx,
-            wait_opcode_idx,
-            QwenConfig::NUM_Q_HEADS + inst.kv_head_idx);
-        int32_t* bar_v = &barriers(
-            inst.layer_idx,
-            wait_opcode_idx,
-            QwenConfig::NUM_Q_HEADS + QwenConfig::NUM_KV_HEADS + inst.kv_head_idx);
-        barrier_wait(bar_k, QkvTilesPerHead);
-        barrier_wait(bar_v, QkvTilesPerHead);
-    }
-    __syncthreads();
-
-    // Load the resident Q vectors after acquiring all Q/K/V dependencies.
-    // CTA-wide cooperative load.  The GQA8 Q tile is larger than this CTA,
-    // so every thread may load more than one element.
-    constexpr int kQLoadElems = GQAGroup * kHeadDim;
-    for (int q_idx = tid; q_idx < kQLoadElems;
-         q_idx += KernelConfig::NUM_THREADS) {
-        int h = q_idx / kHeadDim;
-        int d = q_idx % kHeadDim;
-        long q_offset = (long)(q_head_start + h) * kHeadDim + d;
-        s.q_vectors[q_idx] = static_cast<float>(g.get_q_post_rope()(q_offset));
-    }
-    __syncthreads();
-
-    float r_q[kHeadValuesPerLane];
-    if (my_head_idx < GQAGroup) {
-        #pragma unroll
-        for (int value = 0; value < kHeadValuesPerLane; ++value) {
-            r_q[value] = s.q_vectors[
-                my_head_idx * kHeadDim + lane_id +
-                value * KernelConfig::WARP_SIZE];
-        }
-    }
-
-    // ========================================================================
-    // Main Loop (Pipeline)
-    // ========================================================================
-
-    // Accumulators
-    float r_m = -INFINITY;
-    float r_l = 0.0f;
-    float r_o[kHeadValuesPerLane] = {};
-
-    int num_tiles = (inst.kv_len + kBlockSize - 1) / kBlockSize;
-    int stage = 0;
-
-    // CuTe: K/V tile smem [kBlockSize, HEAD_DIM] per stage
-    auto get_k_tile = [&](int s_idx) {
-        return make_tensor(
-            make_smem_ptr(s.k_tiles[s_idx]),
-            make_shape(Int<kBlockSize>{}, Int<kHeadDim>{}),
-            LayoutRight{}
-        );
-    };
-    auto get_v_tile = [&](int s_idx) {
-        return make_tensor(
-            make_smem_ptr(s.v_tiles[s_idx]),
-            make_shape(Int<kBlockSize>{}, Int<kHeadDim>{}),
-            LayoutRight{}
-        );
-    };
-
-    auto load_tile_manual = [&](int tile_idx, int s_idx) {
-        int t_start = inst.kv_start + tile_idx * kBlockSize;
-        int t_count = min(kBlockSize, inst.kv_len - tile_idx * kBlockSize);
-        auto t_k_dst = get_k_tile(s_idx);
-        auto t_v_dst = get_v_tile(s_idx);
-
-        // 8 bfloat16 = 16 bytes per vector.
-        constexpr int kVectorsPerToken = kHeadDim / 8;
-        int num_vecs = (t_count * kHeadDim) / 8;
-        for (int i = tid; i < num_vecs; i += blockDim.x) {
-            int token_in_tile = i / kVectorsPerToken;
-            int vec_in_token  = i % kVectorsPerToken;
-            int dim_offset    = vec_in_token * 8;
-            int abs_token_idx = t_start + token_in_tile;
-
-            cp_async_cg<16>(&t_k_dst(token_in_tile, dim_offset),
-                            &k_cache_layer(abs_token_idx, inst.kv_head_idx, dim_offset));
-            cp_async_cg<16>(&t_v_dst(token_in_tile, dim_offset),
-                            &v_cache_layer(abs_token_idx, inst.kv_head_idx, dim_offset));
-        }
-        cp_async_fence();
-    };
-
-    if (num_tiles > 0) {
-        load_tile_manual(0, 0);
-    }
-
-    for (int tile = 0; tile < num_tiles; ++tile) {
-        if (tile + 1 < num_tiles) load_tile_manual(tile + 1, stage ^ 1);
-
-        if (tile + 1 < num_tiles) cp_async_wait<1>();
-        else cp_async_wait<0>();
-        __syncthreads();
-
-        if (my_head_idx < GQAGroup) {
-            int t_count = min(kBlockSize, inst.kv_len - tile * kBlockSize);
-            int my_t_start = my_group_warp_idx * kTokensPerWarp;
-            int my_t_end   = min(my_t_start + kTokensPerWarp, t_count);
-
-            auto t_k_curr = get_k_tile(stage);
-            auto t_v_curr = get_v_tile(stage);
-
-            for (int t = my_t_start; t < my_t_end; ++t) {
-                // Q * K
-                float score = 0.0f;
-                #pragma unroll
-                for (int value = 0; value < kHeadValuesPerLane; ++value) {
-                    int dim = lane_id + value * KernelConfig::WARP_SIZE;
-                    score = fmaf(
-                        r_q[value],
-                        static_cast<float>(t_k_curr(t, dim)),
-                        score);
-                }
-                score = warp_reduce_sum(score);
-                score *= (g.attn_scale * Log2E);
-
-                // Update Accumulators (Online Softmax)
-                float m_prev = r_m;
-                float m_new = max(m_prev, score);
-                float exp_score = exp2f(score - m_new);
-                float correction = exp2f(m_prev - m_new);
-
-                r_l = r_l * correction + exp_score;
-                #pragma unroll
-                for (int value = 0; value < kHeadValuesPerLane; ++value) {
-                    int dim = lane_id + value * KernelConfig::WARP_SIZE;
-                    float v = static_cast<float>(t_v_curr(t, dim));
-                    r_o[value] =
-                        r_o[value] * correction + exp_score * v;
-                }
-                r_m = m_new;
-            }
-        }
-
-        stage ^= 1;
-        __syncthreads();
-    }
-
-    // ========================================================================
-    // Epilogue (Intra-Group Reduction)
-    // ========================================================================
-
-    // CuTe: [GqaGroup][GroupWarps][HeadDim + m + l]
-    auto t_s_reduce = make_tensor(
-        make_smem_ptr(s.reduce_workspace),
-        make_shape(Int<GQAGroup>{}, Int<kGroupWarps>{}, Int<kReduceDim>{}),
-        make_stride(Int<kGroupWarps * kReduceDim>{}, Int<kReduceDim>{}, _1{})
-    );
-
-    // Write Partial Results to Shared Memory (dim 64 = m, 65 = l)
-    constexpr int kM = QwenConfig::HEAD_DIM;
-    constexpr int kL = QwenConfig::HEAD_DIM + 1;
-    if (my_head_idx < GQAGroup) {
-        #pragma unroll
-        for (int value = 0; value < kHeadValuesPerLane; ++value) {
-            t_s_reduce(
-                my_head_idx,
-                my_group_warp_idx,
-                lane_id + value * KernelConfig::WARP_SIZE) = r_o[value];
-        }
-        if (lane_id == 0) {
-            t_s_reduce(my_head_idx, my_group_warp_idx, kM)     = r_m;
-            t_s_reduce(my_head_idx, my_group_warp_idx, kL) = r_l;
-        }
-    }
-    __syncthreads();
-
-    // Reduce across group warps (only warp 0 of each head group)
-    if (my_head_idx < GQAGroup && my_group_warp_idx == 0) {
-        float final_m  = t_s_reduce(my_head_idx, 0, kM);
-        float final_l  = t_s_reduce(my_head_idx, 0, kL);
-        float final_o[kHeadValuesPerLane];
-        #pragma unroll
-        for (int value = 0; value < kHeadValuesPerLane; ++value) {
-            final_o[value] = t_s_reduce(
-                my_head_idx,
-                0,
-                lane_id + value * KernelConfig::WARP_SIZE);
-        }
-
-        for (int w = 1; w < kGroupWarps; ++w) {
-            float next_m = t_s_reduce(my_head_idx, w, kM);
-            if (next_m == -INFINITY) continue;
-
-            float next_l = t_s_reduce(my_head_idx, w, kL);
-            float new_max = max(final_m, next_m);
-            float scale_final = exp2f(final_m - new_max);
-            float scale_next  = exp2f(next_m - new_max);
-
-            final_l = final_l * scale_final + next_l * scale_next;
-
-            #pragma unroll
-            for (int value = 0; value < kHeadValuesPerLane; ++value) {
-                float next_o = t_s_reduce(
-                    my_head_idx,
-                    w,
-                    lane_id + value * KernelConfig::WARP_SIZE);
-                final_o[value] =
-                    final_o[value] * scale_final + next_o * scale_next;
-            }
-
-            final_m = new_max;
-        }
-
-        // Normalize
-        if (final_l > 1e-6f) {
-            float inv_l = 1.0f / final_l;
-            #pragma unroll
-            for (int value = 0; value < kHeadValuesPerLane; ++value) {
-                final_o[value] *= inv_l;
-            }
-        }
-        float final_lse = (final_m == -INFINITY) ? -INFINITY : (final_m + log2f(final_l));
-
-        // Write Output using CuTe tensor accessors
-        int abs_q_head = q_head_start + my_head_idx;
-
-        auto attn_lse_inter = g.get_attn_lse_intermediates();
-        auto attn_out_inter = g.get_attn_out_intermediates();
-
-        if (lane_id == 0) {
-            attn_lse_inter(abs_q_head, inst.partial_idx) = final_lse;
-        }
-
-        #pragma unroll
-        for (int value = 0; value < kHeadValuesPerLane; ++value) {
-            attn_out_inter(
-                abs_q_head,
-                inst.partial_idx,
-                lane_id + value * KernelConfig::WARP_SIZE) = final_o[value];
-        }
-    }
-
-    __syncthreads();
-
-    // Update barriers
-    if (tid < GQAGroup) {
-        int abs_q_head = q_head_start + tid;
-        int my_opcode_idx =
-            BARRIER_ROW(OPCODE_ATTENTION_PARTIAL);
-        auto barriers = g.get_barrier();
-        barrier_publish(&barriers(inst.layer_idx, my_opcode_idx, abs_q_head), 1);
-    }
-}
-
-} // namespace megakernel
+}  // namespace qwen25

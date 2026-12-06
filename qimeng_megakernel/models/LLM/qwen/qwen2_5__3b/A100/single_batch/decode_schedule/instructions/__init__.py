@@ -1,5 +1,6 @@
-"""Qwen2.5 3B A100 decode instruction package."""
+"""Qwen2.5 3B A100 decode_schedule instructions (full decode)."""
 from .instruction_defs import (
+    BARRIER_ROW,
     RMS_QKVProj_GEMV_RoPE,
     DecodeAttentionSplitKV,
     DecodeAttentionReduction,
@@ -8,18 +9,19 @@ from .instruction_defs import (
     DownProj_GEMV_Residual,
     RMS_LMHead_GEMV,
     TILE_N_GRANULARITY,
+    EXPECTED_DOWNPROJ_ARRIVALS,
+    DOWNPROJ_BARRIER_COUNT,
+    ATTENTION_REDUCTION_WORKSPACE_CAPACITY,
+    UPGATE_BLOCKS_PER_SIGNAL_BUCKET,
     SPLIT_K_GRANULARITY,
     NUM_DOWNPROJ_SPLIT_K,
-    UPGATE_BLOCKS_PER_SIGNAL_BUCKET,
-    ATTENTION_REDUCTION_WORKSPACE_CAPACITY,
-    DOWNPROJ_BARRIER_COUNT,
-    BARRIER_ROW,
 )
 from . import scheduler
 from . import instruction_defs
 from . import python_vm
 
 __all__ = [
+    "BARRIER_ROW",
     "RMS_QKVProj_GEMV_RoPE",
     "DecodeAttentionSplitKV",
     "DecodeAttentionReduction",
@@ -28,12 +30,12 @@ __all__ = [
     "DownProj_GEMV_Residual",
     "RMS_LMHead_GEMV",
     "TILE_N_GRANULARITY",
+    "EXPECTED_DOWNPROJ_ARRIVALS",
+    "DOWNPROJ_BARRIER_COUNT",
+    "ATTENTION_REDUCTION_WORKSPACE_CAPACITY",
+    "UPGATE_BLOCKS_PER_SIGNAL_BUCKET",
     "SPLIT_K_GRANULARITY",
     "NUM_DOWNPROJ_SPLIT_K",
-    "UPGATE_BLOCKS_PER_SIGNAL_BUCKET",
-    "ATTENTION_REDUCTION_WORKSPACE_CAPACITY",
-    "DOWNPROJ_BARRIER_COUNT",
-    "BARRIER_ROW",
     "scheduler",
     "instruction_defs",
     "python_vm",

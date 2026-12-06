@@ -1,925 +1,303 @@
-// Multi-batch decode MegaKernel entrypoint.
-
-#include <cuda_runtime.h>
-#include <cute/tensor.hpp>
-#include <ATen/cuda/CUDAContext.h>
-
-#include "globals.cuh"
-#include "instruction_list.cuh"
-#include "kernel_config.cuh"
-#include "profiling.cuh"
-#include "decode_attn_rms.cu"
-#include "decode_mlp_rms.cu"
-#include "decode_lmhead_rms.cu"
-#include "qkv_gemm_rope.cu"
-// Active splitkv path is CuTe-only; do not switch this include to attn_* PTX PV.
-#include "decode_attention_splitkv.cu"
-#include "decode_attention_reduction.cu"
-#include "decode_oproj_gemm_residual.cu"
-#include "decode_upgate_gemm_silu.cu"
-#include "decode_downproj_gemm_residual.cu"
-#include "decode_lmhead_gemm.cu"
-
-#include "mk.h"
-
+#include <algorithm>
+#include <array>
 #include <optional>
 
-using namespace megakernel;
-using namespace cute;
+#include <megakernel/common/embed_argmax.cuh>
+#include <megakernel/common/executor.cuh>
+#include <megakernel/common/torch_helpers.cuh>
 
-// Instruction word count (must be visible to __global__ kernels below).
-constexpr int kMkInstructionWidth = 32;
+#include "rms_qkv_gemm_rope.cu"
+#include "decode_attention.cu"
+#include "oproj_gemm_residual.cu"
+#include "rms_upgate_gemm_silu.cu"
+#include "down_proj_gemm_residual.cu"
+#include "rms_lmhead_gemm.cu"
 
-__global__ __launch_bounds__(
-    KernelConfig::NUM_THREADS,
-    KernelConfig::TARGET_CTAS_PER_SM)
-void mk_kernel(LlamaGlobals g);
-__global__ __launch_bounds__(
-    KernelConfig::NUM_THREADS,
-    KernelConfig::TARGET_CTAS_PER_SM)
-void mk_step_kernel(LlamaGlobals g, int inst_idx);
-
-namespace {
-
-template <typename Kernel>
-void validate_residency(Kernel kernel, size_t smem_size, const char* kernel_name) {
-    int active_ctas = 0;
-    cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &active_ctas,
-        kernel,
-        KernelConfig::NUM_THREADS,
-        smem_size);
-    TORCH_CHECK(
-        err == cudaSuccess,
-        kernel_name,
-        " occupancy query failed: ",
-        cudaGetErrorString(err));
-    TORCH_CHECK(
-        active_ctas >= KernelConfig::TARGET_CTAS_PER_SM,
-        kernel_name,
-        " supports only ",
-        active_ctas,
-        " resident CTA(s)/SM; requested ",
-        KernelConfig::TARGET_CTAS_PER_SM);
-}
-
-static void populate_llama_globals(
-    LlamaGlobals& g,
-    const torch::Tensor& instructions,
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& q_post_rope,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const torch::Tensor& attn_out,
-    const torch::Tensor& attn_lse_intermediates,
-    const torch::Tensor& attn_out_intermediates,
-    const torch::Tensor& silu_out,
-    const torch::Tensor& logits,
-    const torch::Tensor& attn_norm_weights,
-    const torch::Tensor& qkv_weights,
-    const torch::Tensor& rope_cos,
-    const torch::Tensor& rope_sin,
-    const torch::Tensor& o_proj_weights,
-    const torch::Tensor& mlp_norm_weights,
-    const torch::Tensor& up_proj_weights,
-    const torch::Tensor& gate_proj_weights,
-    const torch::Tensor& down_proj_weights,
-    const torch::Tensor& lm_head_norm_weights,
-    const torch::Tensor& lm_head_weights,
-    const torch::Tensor& barriers,
-    const torch::Tensor* prof_buf,
-    int pos_id,
-    int batch_size,
-    float attn_scale,
-    float rms_norm_eps,
-    const std::optional<torch::Tensor>& position_ids,
-    const std::optional<torch::Tensor>& active_mask,
-    const std::optional<torch::Tensor>& attn_partial_valid,
-    const torch::Tensor& attn_rms_out,
-    const torch::Tensor& mlp_rms_out,
-    const torch::Tensor& lm_head_rms_out)
-{
-    g.instruction_ptr   = instructions.data_ptr<int32_t>();
-    g.num_insts         = static_cast<int32_t>(instructions.size(1));
-
-    g.batch_size        = batch_size;
-    g.pos_id            = static_cast<uint32_t>(pos_id);
-    g.position_ids_ptr  = nullptr;
-    g.active_mask_ptr   = nullptr;
-    g.attn_partial_valid_ptr = nullptr;
-
-    if (position_ids.has_value() && position_ids->defined()) {
-        TORCH_CHECK(position_ids->device().is_cuda(), "position_ids must be a CUDA tensor");
-        TORCH_CHECK(position_ids->is_contiguous(), "position_ids must be contiguous");
-        TORCH_CHECK(position_ids->dim() == 1, "position_ids must be 1-D");
-        TORCH_CHECK(position_ids->size(0) == batch_size, "position_ids numel must equal batch_size");
-        TORCH_CHECK(position_ids->scalar_type() == torch::kInt32, "position_ids must be int32");
-        g.position_ids_ptr = position_ids->data_ptr<int32_t>();
-    }
-
-    if (active_mask.has_value() && active_mask->defined()) {
-        TORCH_CHECK(active_mask->device().is_cuda(), "active_mask must be a CUDA tensor");
-        TORCH_CHECK(active_mask->is_contiguous(), "active_mask must be contiguous");
-        TORCH_CHECK(active_mask->dim() == 1, "active_mask must be 1-D");
-        TORCH_CHECK(active_mask->size(0) == batch_size, "active_mask numel must equal batch_size");
-        auto st = active_mask->scalar_type();
-        if (st == torch::kUInt8) {
-            g.active_mask_ptr = active_mask->data_ptr<uint8_t>();
-        } else if (st == torch::kBool) {
-            g.active_mask_ptr = reinterpret_cast<uint8_t*>(active_mask->data_ptr<bool>());
-        } else {
-            TORCH_CHECK(false, "active_mask must be torch.uint8 or torch.bool");
-        }
-    }
-
-    if (attn_partial_valid.has_value() && attn_partial_valid->defined()) {
-        TORCH_CHECK(attn_partial_valid->device().is_cuda(), "attn_partial_valid must be a CUDA tensor");
-        TORCH_CHECK(attn_partial_valid->is_contiguous(), "attn_partial_valid must be contiguous");
-        TORCH_CHECK(attn_partial_valid->dim() == 3, "attn_partial_valid must be 3-D");
-        TORCH_CHECK(attn_partial_valid->size(0) == batch_size, "attn_partial_valid batch dim must equal batch_size");
-        TORCH_CHECK(attn_partial_valid->size(1) == LlamaConfig::NUM_Q_HEADS, "attn_partial_valid head dim must equal NUM_Q_HEADS");
-        const int32_t expected_splits = (attn_lse_intermediates.dim() >= 3)
-            ? static_cast<int32_t>(attn_lse_intermediates.size(2))
-            : static_cast<int32_t>(attn_lse_intermediates.size(1));
-        TORCH_CHECK(attn_partial_valid->size(2) == expected_splits, "attn_partial_valid split dim must equal attn_lse_intermediates.size(-1)");
-        auto st = attn_partial_valid->scalar_type();
-        if (st == torch::kUInt8) {
-            g.attn_partial_valid_ptr = attn_partial_valid->data_ptr<uint8_t>();
-        } else if (st == torch::kBool) {
-            g.attn_partial_valid_ptr = reinterpret_cast<uint8_t*>(attn_partial_valid->data_ptr<bool>());
-        } else {
-            TORCH_CHECK(false, "attn_partial_valid must be torch.uint8 or torch.bool");
-        }
-    }
-
-    g.hidden_state_ptr  = reinterpret_cast<bfloat16_t*>(hidden_states.data_ptr<torch::BFloat16>());
-    g.q_post_rope_ptr   = reinterpret_cast<bfloat16_t*>(q_post_rope.data_ptr<torch::BFloat16>());
-    g.attn_out_ptr      = reinterpret_cast<bfloat16_t*>(attn_out.data_ptr<torch::BFloat16>());
-    g.silu_out_ptr      = reinterpret_cast<bfloat16_t*>(silu_out.data_ptr<torch::BFloat16>());
-    g.logits_ptr        = reinterpret_cast<bfloat16_t*>(logits.data_ptr<torch::BFloat16>());
-
-    g.attn_lse_ptr       = attn_lse_intermediates.data_ptr<float>();
-    g.attn_out_inter_ptr = attn_out_intermediates.data_ptr<float>();
-
-    g.k_cache_ptr = reinterpret_cast<bfloat16_t*>(k_cache.data_ptr<torch::BFloat16>());
-    g.v_cache_ptr = reinterpret_cast<bfloat16_t*>(v_cache.data_ptr<torch::BFloat16>());
-
-    g.attn_norm_ptr  = reinterpret_cast<bfloat16_t*>(attn_norm_weights.data_ptr<torch::BFloat16>());
-    g.qkv_weight_ptr = reinterpret_cast<bfloat16_t*>(qkv_weights.data_ptr<torch::BFloat16>());
-
-    g.rope_cos_ptr = rope_cos.data_ptr<float>();
-    g.rope_sin_ptr = rope_sin.data_ptr<float>();
-    g.max_seq_len  = static_cast<int32_t>(k_cache.size(2));
-
-    g.o_weight_ptr    = reinterpret_cast<bfloat16_t*>(o_proj_weights.data_ptr<torch::BFloat16>());
-    g.mlp_norm_ptr    = reinterpret_cast<bfloat16_t*>(mlp_norm_weights.data_ptr<torch::BFloat16>());
-    g.up_weight_ptr   = reinterpret_cast<bfloat16_t*>(up_proj_weights.data_ptr<torch::BFloat16>());
-    g.gate_weight_ptr = reinterpret_cast<bfloat16_t*>(gate_proj_weights.data_ptr<torch::BFloat16>());
-    g.down_weight_ptr = reinterpret_cast<bfloat16_t*>(down_proj_weights.data_ptr<torch::BFloat16>());
-    g.lm_head_norm_ptr   = reinterpret_cast<bfloat16_t*>(lm_head_norm_weights.data_ptr<torch::BFloat16>());
-    g.lm_head_weight_ptr = reinterpret_cast<bfloat16_t*>(lm_head_weights.data_ptr<torch::BFloat16>());
-
-    g.barrier_ptr        = barriers.data_ptr<int32_t>();
-    g.num_layer_barriers = static_cast<int32_t>(barriers.size(1));
-
-    g.attn_scale   = attn_scale;
-    g.rms_norm_eps = rms_norm_eps;
-    g.max_splits = (attn_lse_intermediates.dim() >= 3)
-        ? static_cast<int32_t>(attn_lse_intermediates.size(2))
-        : static_cast<int32_t>(attn_lse_intermediates.size(1));
-
-    {
-        auto last_dim = static_cast<int32_t>(barriers.size(2));
-        g.barrier_stride = (batch_size > 0) ? (last_dim / batch_size) : last_dim;
-    }
-
-    const torch::Tensor& lm_head_rms_scratch =
-        lm_head_rms_out.defined() ? lm_head_rms_out : mlp_rms_out;
-
-    TORCH_CHECK(attn_rms_out.defined(), "attn_rms_out must be provided");
-    TORCH_CHECK(mlp_rms_out.defined(), "mlp_rms_out must be provided");
-    TORCH_CHECK(lm_head_rms_scratch.defined(), "lm_head_rms_out must be provided");
-    TORCH_CHECK(attn_rms_out.is_cuda(), "attn_rms_out must be CUDA");
-    TORCH_CHECK(mlp_rms_out.is_cuda(), "mlp_rms_out must be CUDA");
-    TORCH_CHECK(lm_head_rms_scratch.is_cuda(), "lm_head_rms_out must be CUDA");
-    TORCH_CHECK(attn_rms_out.scalar_type() == torch::kBFloat16, "attn_rms_out must be bf16");
-    TORCH_CHECK(mlp_rms_out.scalar_type() == torch::kBFloat16, "mlp_rms_out must be bf16");
-    TORCH_CHECK(lm_head_rms_scratch.scalar_type() == torch::kBFloat16, "lm_head_rms_out must be bf16");
-    TORCH_CHECK(attn_rms_out.dim() == 2, "attn_rms_out must be [B, H]");
-    TORCH_CHECK(mlp_rms_out.dim() == 2, "mlp_rms_out must be [B, H]");
-    TORCH_CHECK(lm_head_rms_scratch.dim() == 2, "lm_head_rms_out must be [B, H]");
-    TORCH_CHECK(attn_rms_out.size(1) == LlamaConfig::HIDDEN_DIM, "attn_rms_out H mismatch");
-    TORCH_CHECK(mlp_rms_out.size(1) == LlamaConfig::HIDDEN_DIM, "mlp_rms_out H mismatch");
-    TORCH_CHECK(lm_head_rms_scratch.size(1) == LlamaConfig::HIDDEN_DIM, "lm_head_rms_out H mismatch");
-    TORCH_CHECK(attn_rms_out.size(0) == batch_size, "attn_rms_out batch dim must match batch_size");
-    TORCH_CHECK(mlp_rms_out.size(0) == batch_size, "mlp_rms_out batch dim must match batch_size");
-    TORCH_CHECK(lm_head_rms_scratch.size(0) == batch_size, "lm_head_rms_out batch dim must match batch_size");
-    g.attn_rms_out_ptr = reinterpret_cast<bfloat16_t*>(attn_rms_out.data_ptr<torch::BFloat16>());
-    g.mlp_rms_out_ptr = reinterpret_cast<bfloat16_t*>(mlp_rms_out.data_ptr<torch::BFloat16>());
-    g.lm_head_rms_out_ptr = reinterpret_cast<bfloat16_t*>(lm_head_rms_scratch.data_ptr<torch::BFloat16>());
-
-    g.debug_buf  = nullptr;
-#if defined(ENABLE_PROFILING) || defined(ENABLE_BOUNDARY_PROFILING)
-    g.prof_ptr = nullptr;
-    g.prof_max_insts = 0;
-    if (prof_buf != nullptr) {
-        g.prof_ptr = const_cast<int64_t*>(prof_buf->data_ptr<int64_t>());
-        g.prof_max_insts = static_cast<int32_t>(prof_buf->size(1));
-    }
+#ifndef MK_MODULE_NAME
+#define MK_MODULE_NAME qimeng_llama3_2_1b_a100_multi_batch_kernel
 #endif
-}
 
-static void launch_mk_kernel(
-    const torch::Tensor& instructions,
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& q_post_rope,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const torch::Tensor& attn_out,
-    const torch::Tensor& attn_lse_intermediates,
-    const torch::Tensor& attn_out_intermediates,
-    const torch::Tensor& silu_out,
-    const torch::Tensor& logits,
-    const torch::Tensor& attn_norm_weights,
-    const torch::Tensor& qkv_weights,
-    const torch::Tensor& rope_cos,
-    const torch::Tensor& rope_sin,
-    const torch::Tensor& o_proj_weights,
-    const torch::Tensor& mlp_norm_weights,
-    const torch::Tensor& up_proj_weights,
-    const torch::Tensor& gate_proj_weights,
-    const torch::Tensor& down_proj_weights,
-    const torch::Tensor& lm_head_norm_weights,
-    const torch::Tensor& lm_head_weights,
-    const torch::Tensor& barriers,
-    const torch::Tensor* prof_buf,
-    int pos_id,
-    int batch_size,
-    float attn_scale,
-    float rms_norm_eps,
-    const std::optional<torch::Tensor>& position_ids,
-    const std::optional<torch::Tensor>& active_mask,
-    const std::optional<torch::Tensor>& attn_partial_valid,
-    const torch::Tensor& attn_rms_out,
-    const torch::Tensor& mlp_rms_out,
-    const torch::Tensor& lm_head_rms_out)
-{
-    LlamaGlobals g{};
-    populate_llama_globals(
-        g,
-        instructions,
-        hidden_states,
-        q_post_rope,
-        k_cache,
-        v_cache,
-        attn_out,
-        attn_lse_intermediates,
-        attn_out_intermediates,
-        silu_out,
-        logits,
-        attn_norm_weights,
-        qkv_weights,
-        rope_cos,
-        rope_sin,
-        o_proj_weights,
-        mlp_norm_weights,
-        up_proj_weights,
-        gate_proj_weights,
-        down_proj_weights,
-        lm_head_norm_weights,
-        lm_head_weights,
-        barriers,
-        prof_buf,
-        pos_id,
-        batch_size,
-        attn_scale,
-        rms_norm_eps,
-        position_ids,
-        active_mask,
-        attn_partial_valid,
-        attn_rms_out,
-        mlp_rms_out,
-        lm_head_rms_out);
+namespace llama_mb {
 
-    size_t smem_size = sizeof(SmemLayout);
+using megakernel::make_view;
+using Config = a100_mb16_config;
 
-    cudaError_t err = cudaFuncSetAttribute(
-        mk_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        smem_size);
-    TORCH_CHECK(
-        err == cudaSuccess,
-        "mk cudaFuncSetAttribute failed: ",
-        cudaGetErrorString(err));
-    validate_residency(mk_kernel, smem_size, "mk_kernel");
+template <bool Greedy>
+struct KernelStep : decode_step {
+    static constexpr bool fused_greedy = Greedy;
+    int step;
 
-    const int num_worker_grid = static_cast<int>(instructions.size(0));
-    TORCH_CHECK(
-        num_worker_grid > 0 && num_worker_grid <= KernelConfig::NUM_WORKERS,
-        "instructions.size(0) must be in [1, ",
-        KernelConfig::NUM_WORKERS,
-        "] for this kernel configuration, got ",
-        num_worker_grid);
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    mk_kernel<<<num_worker_grid, KernelConfig::NUM_THREADS, smem_size, stream>>>(g);
+    __device__ KernelStep(const globals &args, int iteration)
+        : decode_step(args), step(iteration) {}
+};
 
-    err = cudaGetLastError();
-    TORCH_CHECK(err == cudaSuccess, "mk launch failed: ", cudaGetErrorString(err));
-}
+template <class Step>
+__device__ __forceinline__ void run_queue(const Step &g, unsigned char *scratch) {
+    constexpr int ALIGNMENT = 128;
+    constexpr int CHUNK = 128;
+    constexpr int FIELDS = 12;
+    constexpr int WIDTH = Config::INSTRUCTION_WIDTH;
+    constexpr size_t projection_bytes =
+        sizeof(projection::projection_scratch<Config::NUM_THREADS, BATCH_CAPACITY>);
+    constexpr size_t attention_bytes = sizeof(decode_attention<Config, Step>::scratchpad);
+    constexpr size_t scratch_bytes = std::max(projection_bytes, attention_bytes);
+    constexpr size_t QUEUE_OFFSET = (scratch_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+    static_assert(FIELDS <= WIDTH);
+    static_assert(QUEUE_OFFSET + CHUNK * FIELDS * sizeof(int) <= Config::DYNAMIC_SHARED_MEMORY);
 
-static void launch_mk_step_kernel(
-    const torch::Tensor& instructions,
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& q_post_rope,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const torch::Tensor& attn_out,
-    const torch::Tensor& attn_lse_intermediates,
-    const torch::Tensor& attn_out_intermediates,
-    const torch::Tensor& silu_out,
-    const torch::Tensor& logits,
-    const torch::Tensor& attn_norm_weights,
-    const torch::Tensor& qkv_weights,
-    const torch::Tensor& rope_cos,
-    const torch::Tensor& rope_sin,
-    const torch::Tensor& o_proj_weights,
-    const torch::Tensor& mlp_norm_weights,
-    const torch::Tensor& up_proj_weights,
-    const torch::Tensor& gate_proj_weights,
-    const torch::Tensor& down_proj_weights,
-    const torch::Tensor& lm_head_norm_weights,
-    const torch::Tensor& lm_head_weights,
-    const torch::Tensor& barriers,
-    const torch::Tensor* prof_buf,
-    int pos_id,
-    int batch_size,
-    float attn_scale,
-    float rms_norm_eps,
-    const std::optional<torch::Tensor>& position_ids,
-    const std::optional<torch::Tensor>& active_mask,
-    const std::optional<torch::Tensor>& attn_partial_valid,
-    const torch::Tensor& attn_rms_out,
-    const torch::Tensor& mlp_rms_out,
-    const torch::Tensor& lm_head_rms_out,
-    int inst_idx)
-{
-    TORCH_CHECK(
-        inst_idx >= 0 && inst_idx < static_cast<int>(instructions.size(1)),
-        "mk_step: inst_idx out of range");
-
-    LlamaGlobals g{};
-    populate_llama_globals(
-        g,
-        instructions,
-        hidden_states,
-        q_post_rope,
-        k_cache,
-        v_cache,
-        attn_out,
-        attn_lse_intermediates,
-        attn_out_intermediates,
-        silu_out,
-        logits,
-        attn_norm_weights,
-        qkv_weights,
-        rope_cos,
-        rope_sin,
-        o_proj_weights,
-        mlp_norm_weights,
-        up_proj_weights,
-        gate_proj_weights,
-        down_proj_weights,
-        lm_head_norm_weights,
-        lm_head_weights,
-        barriers,
-        prof_buf,
-        pos_id,
-        batch_size,
-        attn_scale,
-        rms_norm_eps,
-        position_ids,
-        active_mask,
-        attn_partial_valid,
-        attn_rms_out,
-        mlp_rms_out,
-        lm_head_rms_out);
-
-    size_t smem_size = sizeof(SmemLayout);
-
-    cudaError_t err = cudaFuncSetAttribute(
-        mk_step_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        smem_size);
-    TORCH_CHECK(
-        err == cudaSuccess,
-        "mk_step cudaFuncSetAttribute failed: ",
-        cudaGetErrorString(err));
-    validate_residency(mk_step_kernel, smem_size, "mk_step_kernel");
-
-    const int num_worker_grid = static_cast<int>(instructions.size(0));
-    TORCH_CHECK(
-        num_worker_grid > 0 && num_worker_grid <= KernelConfig::NUM_WORKERS,
-        "instructions.size(0) exceeds this kernel configuration's worker count");
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    mk_step_kernel<<<num_worker_grid, KernelConfig::NUM_THREADS, smem_size, stream>>>(g, inst_idx);
-
-    err = cudaGetLastError();
-    TORCH_CHECK(err == cudaSuccess, "mk_step launch failed: ", cudaGetErrorString(err));
-}
-
-static void launch_mk_step_loop(
-    const torch::Tensor& instructions,
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& q_post_rope,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const torch::Tensor& attn_out,
-    const torch::Tensor& attn_lse_intermediates,
-    const torch::Tensor& attn_out_intermediates,
-    const torch::Tensor& silu_out,
-    const torch::Tensor& logits,
-    const torch::Tensor& attn_norm_weights,
-    const torch::Tensor& qkv_weights,
-    const torch::Tensor& rope_cos,
-    const torch::Tensor& rope_sin,
-    const torch::Tensor& o_proj_weights,
-    const torch::Tensor& mlp_norm_weights,
-    const torch::Tensor& up_proj_weights,
-    const torch::Tensor& gate_proj_weights,
-    const torch::Tensor& down_proj_weights,
-    const torch::Tensor& lm_head_norm_weights,
-    const torch::Tensor& lm_head_weights,
-    const torch::Tensor& barriers,
-    const torch::Tensor* prof_buf,
-    int pos_id,
-    int batch_size,
-    float attn_scale,
-    float rms_norm_eps,
-    const std::optional<torch::Tensor>& position_ids,
-    const std::optional<torch::Tensor>& active_mask,
-    const std::optional<torch::Tensor>& attn_partial_valid,
-    const torch::Tensor& attn_rms_out,
-    const torch::Tensor& mlp_rms_out,
-    const torch::Tensor& lm_head_rms_out)
-{
-    LlamaGlobals g{};
-    populate_llama_globals(
-        g,
-        instructions,
-        hidden_states,
-        q_post_rope,
-        k_cache,
-        v_cache,
-        attn_out,
-        attn_lse_intermediates,
-        attn_out_intermediates,
-        silu_out,
-        logits,
-        attn_norm_weights,
-        qkv_weights,
-        rope_cos,
-        rope_sin,
-        o_proj_weights,
-        mlp_norm_weights,
-        up_proj_weights,
-        gate_proj_weights,
-        down_proj_weights,
-        lm_head_norm_weights,
-        lm_head_weights,
-        barriers,
-        prof_buf,
-        pos_id,
-        batch_size,
-        attn_scale,
-        rms_norm_eps,
-        position_ids,
-        active_mask,
-        attn_partial_valid,
-        attn_rms_out,
-        mlp_rms_out,
-        lm_head_rms_out);
-
-    const int num_insts = static_cast<int>(instructions.size(1));
-    const int num_worker_grid = static_cast<int>(instructions.size(0));
-    TORCH_CHECK(
-        num_worker_grid > 0 && num_worker_grid <= KernelConfig::NUM_WORKERS,
-        "instructions.size(0) exceeds this kernel configuration's worker count");
-
-    size_t smem_size = sizeof(SmemLayout);
-    cudaError_t err = cudaFuncSetAttribute(
-        mk_step_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        smem_size);
-    TORCH_CHECK(
-        err == cudaSuccess,
-        "mk_step_loop cudaFuncSetAttribute failed: ",
-        cudaGetErrorString(err));
-    validate_residency(mk_step_kernel, smem_size, "mk_step_kernel");
-
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    for (int i = 0; i < num_insts; ++i) {
-        mk_step_kernel<<<num_worker_grid, KernelConfig::NUM_THREADS, smem_size, stream>>>(g, i);
-        err = cudaGetLastError();
-        TORCH_CHECK(
-            err == cudaSuccess,
-            "mk_step_loop launch failed at instruction ",
-            i,
-            ": ",
-            cudaGetErrorString(err));
-    }
-}
-}  // namespace
-
-// =============================================================================
-// Device: dispatch one instruction slot (instruction words already in smem)
-// =============================================================================
-
-__device__ __forceinline__ void mk_dispatch_instruction(
-    LlamaGlobals& g,
-    SmemLayout& smem,
-    int sm_id,
-    int inst_idx)
-{
-    int opcode = smem.instruction[0];
-    PROF_RECORD_START(g, sm_id, inst_idx, opcode);
-    switch (opcode) {
-        case OPCODE_QKV_GEMM_ROPE:
-            qkv_gemm_rope(g, smem, inst_idx);
-            break;
-        case OPCODE_ATTN_RMS:
-            decode_attn_rms(g, smem, inst_idx);
-            break;
-        case OPCODE_MLP_RMS:
-            decode_mlp_rms(g, smem, inst_idx);
-            break;
-        case OPCODE_LMHEAD_RMS:
-            decode_lmhead_rms(g, smem, inst_idx);
-            break;
-        case OPCODE_ATTENTION_PARTIAL:
-            decode_attention_splitkv(g, smem, inst_idx);
-            break;
-        case OPCODE_ATTENTION_REDUCTION:
-            decode_attention_reduction(g, smem, inst_idx);
-            break;
-        case OPCODE_O_PROJ_RESIDUAL:
-            decode_oproj_gemm_residual(g, smem, inst_idx);
-            break;
-        case OPCODE_UPGATE_SILU:
-            decode_upgate_gemm_silu(g, smem, inst_idx);
-            break;
-        case OPCODE_DOWN_PROJ_RESIDUAL:
-            decode_downproj_gemm_residual(g, smem, inst_idx);
-            break;
-        case OPCODE_LMHEAD_GEMM:
-            decode_lmhead_gemm(g, smem, inst_idx);
-            break;
-        default:
-            break;
-    }
-    PROF_RECORD_DONE(g, sm_id, inst_idx);
-}
-
-// =============================================================================
-// Kernels
-// =============================================================================
-
-__global__ __launch_bounds__(
-    KernelConfig::NUM_THREADS,
-    KernelConfig::TARGET_CTAS_PER_SM)
-void mk_kernel(LlamaGlobals g) {
-    int sm_id = blockIdx.x;
-    int tid   = threadIdx.x;
-
-    extern __shared__ uint8_t raw_smem[];
-    SmemLayout& smem = *reinterpret_cast<SmemLayout*>(raw_smem);
-
-    int32_t* inst_base = g.instruction_ptr
-        + sm_id * g.num_insts * kMkInstructionWidth;
-
-    for (int i = 0; i < g.num_insts; ++i) {
-        if (tid < kMkInstructionWidth)
-            smem.instruction[tid] = inst_base[i * kMkInstructionWidth + tid];
+    const int queues = g.instructions.rows();
+    const int *queue = g.instructions.raw_ptr + blockIdx.x * queues * WIDTH;
+    int *local_queue = reinterpret_cast<int *>(scratch + QUEUE_OFFSET);
+    for (int base = 0; base < queues; base += CHUNK) {
+        const int count = min(CHUNK, queues - base);
         __syncthreads();
-
-        mk_dispatch_instruction(g, smem, sm_id, i);
+        if (!Step::fused_greedy || g.step == 0 || queues > CHUNK) {
+            megakernel::stage_instruction_chunk<WIDTH, FIELDS, Config::NUM_THREADS>(
+                local_queue, queue + base * WIDTH, count);
+        }
         __syncthreads();
+        for (int slot = 0; slot < count; ++slot) {
+            const int *ins = local_queue + slot * FIELDS;
+            const int op = ins[0];
+            if (!op) continue;
+            const int stride = ins[4];
+            if (stride <= 0) asm volatile("trap;");
+            const int dep_expected = ins[7];
+            if (dep_expected > 0) {
+                await_count(counter(g, ins[5], ins[6], ins[8]), dep_expected);
+            }
+            const int completed = megakernel::dispatch_op<Config, Step, rms_qkv_gemm_rope,
+                decode_attention, oproj_gemm_residual, rms_upgate_gemm_silu,
+                down_proj_gemm_residual, rms_lmhead_gemm>(op, g, ins, scratch);
+            if (completed)
+                publish_count(counter(g, ins[1], ins[9], ins[10]), completed);
+        }
     }
 }
 
-__global__ __launch_bounds__(
-    KernelConfig::NUM_THREADS,
-    KernelConfig::TARGET_CTAS_PER_SM)
-void mk_step_kernel(LlamaGlobals g, int inst_idx) {
-    int sm_id = blockIdx.x;
-    int tid   = threadIdx.x;
-
-    extern __shared__ uint8_t raw_smem[];
-    SmemLayout& smem = *reinterpret_cast<SmemLayout*>(raw_smem);
-
-    int32_t* inst_base = g.instruction_ptr
-        + sm_id * g.num_insts * kMkInstructionWidth;
-
-    if (tid < kMkInstructionWidth)
-        smem.instruction[tid] = inst_base[inst_idx * kMkInstructionWidth + tid];
-    __syncthreads();
-
-    mk_dispatch_instruction(g, smem, sm_id, inst_idx);
-    __syncthreads();
+template <bool Greedy>
+__global__ __launch_bounds__(Config::NUM_THREADS, 1) void decode(
+        const __grid_constant__ globals args) {
+    extern __shared__ __align__(128) unsigned char scratch[];
+    const int steps = Greedy ? args.num_steps : 1;
+    for (int step = 0; step < steps; ++step) {
+        const KernelStep<Greedy> g(args, step);
+        if constexpr (Greedy) {
+            if (step == 0 && threadIdx.x < g.batch_size && g.row_active(threadIdx.x) &&
+                steps > g.max_seq_len - g.position(threadIdx.x))
+                asm volatile("trap;");
+            if (blockIdx.x < g.batch_size) {
+                const int row = blockIdx.x;
+                const int64_t token = g.output_tokens[size_t(row) * g.out_stride + g.prompt_len + step];
+                megakernel::embed_copy_row<HIDDEN_DIM, Config::NUM_THREADS>(
+                    g.hidden_states.raw_ptr + row * HIDDEN_DIM, g.embed_tokens, token);
+                megakernel::publish_count(g.step_sync, 1);
+            }
+        }
+        run_queue(g, scratch);
+        if constexpr (Greedy) {
+            // Complete every queue and every opposite-bank clear before advancing.
+            megakernel::publish_count(g.step_sync + 1, 1);
+            if (blockIdx.x == 0) {
+                megakernel::await_count(g.step_sync + 1, (step + 1u) * A100_SM_COUNT);
+                for (int row = threadIdx.x / 32; row < g.batch_size; row += Config::NUM_THREADS / 32) {
+                    const int token = megakernel::final_argmax_reduce_row<A100_SM_COUNT>(
+                        g.argmax_vals + row, g.argmax_idxs + row, BATCH_CAPACITY);
+                    if ((threadIdx.x & 31) == 0)
+                        g.output_tokens[size_t(row) * g.out_stride + g.prompt_len + step + 1] = token;
+                }
+            }
+        }
+        if (g.auto_advance && blockIdx.x == 0) {
+            if (threadIdx.x == 0) {
+                g.decode_state.raw_ptr[0] = g.pos_id + 1;
+                g.decode_state.raw_ptr[1] = g.parity ^ 1;
+            }
+            if (threadIdx.x < g.batch_size && g.row_active(threadIdx.x)) {
+                g.position_ids.raw_ptr[threadIdx.x] = g.position(threadIdx.x) + 1;
+            }
+        }
+        if constexpr (Greedy) {
+            if (blockIdx.x == 0)
+                megakernel::publish_step_done(g.step_sync + 2, step + 1);
+            megakernel::await_count(g.step_sync + 2, step + 1);
+        }
+    }
 }
 
-// =============================================================================
-// Host entry points
-// =============================================================================
+static void launch_mk(
+        const torch::Tensor &instructions,
+        const torch::Tensor &hidden_states,
+        const torch::Tensor &q_post_rope,
+        const torch::Tensor &k_cache,
+        const torch::Tensor &v_cache,
+        const torch::Tensor &attn_out,
+        const torch::Tensor &silu_out,
+        const torch::Tensor &logits,
+        const torch::Tensor &attn_rms_out,
+        const torch::Tensor &mlp_rms_out,
+        const torch::Tensor &lm_head_rms_out,
+        const torch::Tensor &down_partials,
+        const torch::Tensor &attn_norm_weights,
+        const torch::Tensor &qkv_weights,
+        const torch::Tensor &rope_cos,
+        const torch::Tensor &rope_sin,
+        const torch::Tensor &o_proj_weights,
+        const torch::Tensor &mlp_norm_weights,
+        const torch::Tensor &up_proj_weights,
+        const torch::Tensor &gate_proj_weights,
+        const torch::Tensor &down_proj_weights,
+        const torch::Tensor &lm_head_norm_weights,
+        const torch::Tensor &lm_head_weights,
+        const torch::Tensor &Bar,
+        const torch::Tensor &decode_state,
+        int host_position,
+        const torch::Tensor &position_ids,
+        const torch::Tensor &active_mask,
+        int batch_size,
+        int max_seq_len,
+        float attn_scale,
+        float rms_norm_eps,
+        py::object stream_obj = py::none(),
+        std::optional<torch::Tensor> embed_tokens = {},
+        std::optional<torch::Tensor> output_tokens = {},
+        std::optional<torch::Tensor> argmax_vals = {},
+        std::optional<torch::Tensor> argmax_idxs = {},
+        std::optional<torch::Tensor> step_sync = {},
+        int prompt_len = 0, int num_steps = 0) {
+    TORCH_CHECK(instructions.is_cuda(), "instructions must be a CUDA tensor");
+    const int dev = instructions.get_device();
+    static constexpr int kMaxDevices = 16;
+    TORCH_CHECK(dev >= 0 && dev < kMaxDevices, "CUDA device index out of range");
+    c10::cuda::CUDAGuard device_guard(dev);
 
-void mk(
-    const torch::Tensor& instructions,
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& q_post_rope,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const torch::Tensor& attn_out,
-    const torch::Tensor& attn_lse_intermediates,
-    const torch::Tensor& attn_out_intermediates,
-    const torch::Tensor& silu_out,
-    const torch::Tensor& logits,
-    const torch::Tensor& attn_norm_weights,
-    const torch::Tensor& qkv_weights,
-    const torch::Tensor& rope_cos,
-    const torch::Tensor& rope_sin,
-    const torch::Tensor& o_proj_weights,
-    const torch::Tensor& mlp_norm_weights,
-    const torch::Tensor& up_proj_weights,
-    const torch::Tensor& gate_proj_weights,
-    const torch::Tensor& down_proj_weights,
-    const torch::Tensor& lm_head_norm_weights,
-    const torch::Tensor& lm_head_weights,
-    const torch::Tensor& barriers,
-    int   pos_id,
-    int   batch_size,
-    float attn_scale,
-    float rms_norm_eps,
-    const std::optional<torch::Tensor>& position_ids,
-    const std::optional<torch::Tensor>& active_mask,
-    const std::optional<torch::Tensor>& attn_partial_valid,
-    const torch::Tensor& attn_rms_out,
-    const torch::Tensor& mlp_rms_out,
-    const torch::Tensor& lm_head_rms_out)
-{
-    launch_mk_kernel(
-        instructions,
-        hidden_states,
-        q_post_rope,
-        k_cache,
-        v_cache,
-        attn_out,
-        attn_lse_intermediates,
-        attn_out_intermediates,
-        silu_out,
-        logits,
-        attn_norm_weights,
-        qkv_weights,
-        rope_cos,
-        rope_sin,
-        o_proj_weights,
-        mlp_norm_weights,
-        up_proj_weights,
-        gate_proj_weights,
-        down_proj_weights,
-        lm_head_norm_weights,
-        lm_head_weights,
-        barriers,
-        nullptr,
-        pos_id,
-        batch_size,
-        attn_scale,
-        rms_norm_eps,
-        position_ids,
-        active_mask,
-        attn_partial_valid,
-        attn_rms_out,
-        mlp_rms_out,
-        lm_head_rms_out);
+    globals g{};
+    g.instructions = make_view<int, 1, -1, -1, Config::INSTRUCTION_WIDTH>(
+        instructions, "instructions", dev);
+    g.hidden_states = make_view<bf16, 1, 1, BATCH_CAPACITY, HIDDEN_DIM>(
+        hidden_states, "hidden_states", dev);
+    g.q_post_rope = make_view<bf16, 1, 1, BATCH_CAPACITY, HIDDEN_DIM>(
+        q_post_rope, "q_post_rope", dev);
+    g.k_cache = make_view<bf16, NUM_LAYERS, -1, NUM_KV_HEADS, HEAD_DIM>(
+        k_cache, "k_cache", dev);
+    g.v_cache = make_view<bf16, NUM_LAYERS, -1, NUM_KV_HEADS, HEAD_DIM>(
+        v_cache, "v_cache", dev);
+    g.attn_out = make_view<bf16, 1, 1, BATCH_CAPACITY, HIDDEN_DIM>(
+        attn_out, "attn_out", dev);
+    g.silu_out = make_view<bf16, 1, 1, BATCH_CAPACITY, INTERMEDIATE_DIM>(
+        silu_out, "silu_out", dev);
+    g.logits = make_view<bf16, 1, 1, BATCH_CAPACITY, VOCAB_SIZE>(
+        logits, "logits", dev);
+    g.attn_rms_out = make_view<bf16, 1, 1, BATCH_CAPACITY, HIDDEN_DIM>(
+        attn_rms_out, "attn_rms_out", dev);
+    g.mlp_rms_out = make_view<bf16, 1, 1, BATCH_CAPACITY, HIDDEN_DIM>(
+        mlp_rms_out, "mlp_rms_out", dev);
+    g.lm_head_rms_out = make_view<bf16, 1, 1, BATCH_CAPACITY, HIDDEN_DIM>(
+        lm_head_rms_out, "lm_head_rms_out", dev);
+    g.down_partials = make_view<float, 1, DOWN_SPLIT_K, BATCH_CAPACITY, HIDDEN_DIM>(
+        down_partials, "down_partials", dev);
+    g.attn_norm_weights = make_view<bf16, 1, 1, NUM_LAYERS, HIDDEN_DIM>(
+        attn_norm_weights, "attn_norm_weights", dev);
+    g.qkv_weights = make_view<bf16, NUM_LAYERS, QKV_OUT_DIM / 16, HIDDEN_DIM / 16, 256>(
+        qkv_weights, "qkv_weights", dev);
+    g.rope_cos = make_view<float, 1, 1, -1, HEAD_DIM>(rope_cos, "rope_cos", dev);
+    g.rope_sin = make_view<float, 1, 1, -1, HEAD_DIM>(rope_sin, "rope_sin", dev);
+    g.o_proj_weights = make_view<bf16, NUM_LAYERS, HIDDEN_DIM / 16, HIDDEN_DIM / 16, 256>(
+        o_proj_weights, "o_proj_weights", dev);
+    g.mlp_norm_weights = make_view<bf16, 1, 1, NUM_LAYERS, HIDDEN_DIM>(
+        mlp_norm_weights, "mlp_norm_weights", dev);
+    g.up_proj_weights = make_view<bf16, NUM_LAYERS, INTERMEDIATE_DIM / 16, HIDDEN_DIM / 16, 256>(
+        up_proj_weights, "up_proj_weights", dev);
+    g.gate_proj_weights = make_view<bf16, NUM_LAYERS, INTERMEDIATE_DIM / 16, HIDDEN_DIM / 16, 256>(
+        gate_proj_weights, "gate_proj_weights", dev);
+    g.down_proj_weights = make_view<bf16, NUM_LAYERS, HIDDEN_DIM / 16, INTERMEDIATE_DIM / 16, 256>(
+        down_proj_weights, "down_proj_weights", dev);
+    g.lm_head_norm_weights = make_view<bf16, 1, 1, 1, HIDDEN_DIM>(
+        lm_head_norm_weights, "lm_head_norm_weights", dev);
+    g.lm_head_weights = make_view<bf16, 1, VOCAB_SIZE / 16, HIDDEN_DIM / 16, 256>(
+        lm_head_weights, "lm_head_weights", dev);
+    g.Bar = make_view<unsigned, -1, NUM_LAYERS, BARRIER_ROWS, BARRIER_SLOTS>(
+        Bar, "Bar", dev);
+    g.decode_state = make_view<int, 1, 1, 1, 3>(decode_state, "decode_state", dev);
+    g.host_position = host_position;
+    g.position_ids = make_view<long, 1, 1, 1, -1>(position_ids, "position_ids", dev);
+    g.active_mask = make_view<uint8_t, 1, 1, 1, -1>(active_mask, "active_mask", dev);
+    g.batch_size = batch_size;
+    g.max_seq_len = max_seq_len;
+    g.attn_scale = attn_scale;
+    g.rms_norm_eps = rms_norm_eps;
+
+    if (num_steps > 0) {
+        TORCH_CHECK(host_position == -1 && g.Bar.batch() == 2, "greedy decode requires banked state");
+        TORCH_CHECK(embed_tokens && output_tokens && argmax_vals && argmax_idxs && step_sync,
+                    "missing greedy decode buffers");
+        TORCH_CHECK(output_tokens->dim() == 2 && output_tokens->size(0) == batch_size &&
+                    prompt_len >= 0 && int64_t(prompt_len) + num_steps < output_tokens->size(1),
+                    "invalid greedy output window");
+        g.embed_tokens = make_view<bf16, 1, 1, VOCAB_SIZE, HIDDEN_DIM>(*embed_tokens, "embed_tokens", dev).raw_ptr;
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(g.embed_tokens) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(g.hidden_states.raw_ptr) % 16 == 0,
+                    "embedding copy requires 16-byte alignment");
+        g.output_tokens = make_view<int64_t, 1, 1, -1, -1>(*output_tokens, "output_tokens", dev).raw_ptr;
+        g.argmax_vals = make_view<float, 1, 1, A100_SM_COUNT, BATCH_CAPACITY>(*argmax_vals, "argmax_vals", dev).raw_ptr;
+        g.argmax_idxs = make_view<int, 1, 1, A100_SM_COUNT, BATCH_CAPACITY>(*argmax_idxs, "argmax_idxs", dev).raw_ptr;
+        g.step_sync = make_view<unsigned, 1, 1, 1, 3>(*step_sync, "step_sync", dev).raw_ptr;
+        g.out_stride = output_tokens->size(1);
+        g.prompt_len = prompt_len;
+        g.num_steps = num_steps;
+    }
+
+    megakernel::configure_max_smem(
+        dev, g.dynamic_shared_memory(), decode<false>, decode<true>);
+
+    cudaStream_t stream = megakernel::resolve_cuda_stream(stream_obj, dev);
+    if (num_steps > 0)
+        decode<true><<<g.grid(), g.block(), g.dynamic_shared_memory(), stream>>>(g);
+    else
+        decode<false><<<g.grid(), g.block(), g.dynamic_shared_memory(), stream>>>(g);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void mk_step(
-    const torch::Tensor& instructions,
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& q_post_rope,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const torch::Tensor& attn_out,
-    const torch::Tensor& attn_lse_intermediates,
-    const torch::Tensor& attn_out_intermediates,
-    const torch::Tensor& silu_out,
-    const torch::Tensor& logits,
-    const torch::Tensor& attn_norm_weights,
-    const torch::Tensor& qkv_weights,
-    const torch::Tensor& rope_cos,
-    const torch::Tensor& rope_sin,
-    const torch::Tensor& o_proj_weights,
-    const torch::Tensor& mlp_norm_weights,
-    const torch::Tensor& up_proj_weights,
-    const torch::Tensor& gate_proj_weights,
-    const torch::Tensor& down_proj_weights,
-    const torch::Tensor& lm_head_norm_weights,
-    const torch::Tensor& lm_head_weights,
-    const torch::Tensor& barriers,
-    int   inst_idx,
-    int   pos_id,
-    int   batch_size,
-    float attn_scale,
-    float rms_norm_eps,
-    const std::optional<torch::Tensor>& position_ids,
-    const std::optional<torch::Tensor>& active_mask,
-    const std::optional<torch::Tensor>& attn_partial_valid,
-    const torch::Tensor& attn_rms_out,
-    const torch::Tensor& mlp_rms_out,
-    const torch::Tensor& lm_head_rms_out)
-{
-    launch_mk_step_kernel(
-        instructions,
-        hidden_states,
-        q_post_rope,
-        k_cache,
-        v_cache,
-        attn_out,
-        attn_lse_intermediates,
-        attn_out_intermediates,
-        silu_out,
-        logits,
-        attn_norm_weights,
-        qkv_weights,
-        rope_cos,
-        rope_sin,
-        o_proj_weights,
-        mlp_norm_weights,
-        up_proj_weights,
-        gate_proj_weights,
-        down_proj_weights,
-        lm_head_norm_weights,
-        lm_head_weights,
-        barriers,
-        nullptr,
-        pos_id,
-        batch_size,
-        attn_scale,
-        rms_norm_eps,
-        position_ids,
-        active_mask,
-        attn_partial_valid,
-        attn_rms_out,
-        mlp_rms_out,
-        lm_head_rms_out,
-        inst_idx);
-}
+}  // namespace llama_mb
 
-void mk_step_loop(
-    const torch::Tensor& instructions,
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& q_post_rope,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const torch::Tensor& attn_out,
-    const torch::Tensor& attn_lse_intermediates,
-    const torch::Tensor& attn_out_intermediates,
-    const torch::Tensor& silu_out,
-    const torch::Tensor& logits,
-    const torch::Tensor& attn_norm_weights,
-    const torch::Tensor& qkv_weights,
-    const torch::Tensor& rope_cos,
-    const torch::Tensor& rope_sin,
-    const torch::Tensor& o_proj_weights,
-    const torch::Tensor& mlp_norm_weights,
-    const torch::Tensor& up_proj_weights,
-    const torch::Tensor& gate_proj_weights,
-    const torch::Tensor& down_proj_weights,
-    const torch::Tensor& lm_head_norm_weights,
-    const torch::Tensor& lm_head_weights,
-    const torch::Tensor& barriers,
-    int   pos_id,
-    int   batch_size,
-    float attn_scale,
-    float rms_norm_eps,
-    const std::optional<torch::Tensor>& position_ids,
-    const std::optional<torch::Tensor>& active_mask,
-    const std::optional<torch::Tensor>& attn_partial_valid,
-    const torch::Tensor& attn_rms_out,
-    const torch::Tensor& mlp_rms_out,
-    const torch::Tensor& lm_head_rms_out)
-{
-    launch_mk_step_loop(
-        instructions,
-        hidden_states,
-        q_post_rope,
-        k_cache,
-        v_cache,
-        attn_out,
-        attn_lse_intermediates,
-        attn_out_intermediates,
-        silu_out,
-        logits,
-        attn_norm_weights,
-        qkv_weights,
-        rope_cos,
-        rope_sin,
-        o_proj_weights,
-        mlp_norm_weights,
-        up_proj_weights,
-        gate_proj_weights,
-        down_proj_weights,
-        lm_head_norm_weights,
-        lm_head_weights,
-        barriers,
-        nullptr,
-        pos_id,
-        batch_size,
-        attn_scale,
-        rms_norm_eps,
-        position_ids,
-        active_mask,
-        attn_partial_valid,
-        attn_rms_out,
-        mlp_rms_out,
-        lm_head_rms_out);
-}
-
-void mk_profile(
-    const torch::Tensor& instructions,
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& q_post_rope,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const torch::Tensor& attn_out,
-    const torch::Tensor& attn_lse_intermediates,
-    const torch::Tensor& attn_out_intermediates,
-    const torch::Tensor& silu_out,
-    const torch::Tensor& logits,
-    const torch::Tensor& attn_norm_weights,
-    const torch::Tensor& qkv_weights,
-    const torch::Tensor& rope_cos,
-    const torch::Tensor& rope_sin,
-    const torch::Tensor& o_proj_weights,
-    const torch::Tensor& mlp_norm_weights,
-    const torch::Tensor& up_proj_weights,
-    const torch::Tensor& gate_proj_weights,
-    const torch::Tensor& down_proj_weights,
-    const torch::Tensor& lm_head_norm_weights,
-    const torch::Tensor& lm_head_weights,
-    const torch::Tensor& barriers,
-    const torch::Tensor& prof_buf,
-    int   pos_id,
-    int   batch_size,
-    float attn_scale,
-    float rms_norm_eps,
-    const std::optional<torch::Tensor>& position_ids,
-    const std::optional<torch::Tensor>& active_mask,
-    const std::optional<torch::Tensor>& attn_partial_valid,
-    const torch::Tensor& attn_rms_out,
-    const torch::Tensor& mlp_rms_out,
-    const torch::Tensor& lm_head_rms_out)
-{
-    TORCH_CHECK(prof_buf.is_cuda(), "prof_buf must be CUDA tensor");
-    TORCH_CHECK(prof_buf.scalar_type() == torch::kInt64, "prof_buf dtype must be int64");
-    TORCH_CHECK(
-        prof_buf.dim() == 3,
-        "prof_buf must have shape [num_sms, max_insts, PROF_FIELDS_PER_INST]");
-    TORCH_CHECK(
-        prof_buf.size(2) == PROF_FIELDS_PER_INST,
-        "prof_buf last dim must equal PROF_FIELDS_PER_INST");
-    TORCH_CHECK(prof_buf.is_contiguous(), "prof_buf must be contiguous");
-
-    launch_mk_kernel(
-        instructions,
-        hidden_states,
-        q_post_rope,
-        k_cache,
-        v_cache,
-        attn_out,
-        attn_lse_intermediates,
-        attn_out_intermediates,
-        silu_out,
-        logits,
-        attn_norm_weights,
-        qkv_weights,
-        rope_cos,
-        rope_sin,
-        o_proj_weights,
-        mlp_norm_weights,
-        up_proj_weights,
-        gate_proj_weights,
-        down_proj_weights,
-        lm_head_norm_weights,
-        lm_head_weights,
-        barriers,
-        &prof_buf,
-        pos_id,
-        batch_size,
-        attn_scale,
-        rms_norm_eps,
-        position_ids,
-        active_mask,
-        attn_partial_valid,
-        attn_rms_out,
-        mlp_rms_out,
-        lm_head_rms_out);
+PYBIND11_MODULE(MK_MODULE_NAME, m) {
+    m.doc() = "Llama-3.2-1B A100 instruction-queue multi-batch decode";
+    m.def("mk", &llama_mb::launch_mk,
+          "Launch the Llama-3.2-1B A100 multi-batch persistent decode MegaKernel",
+          py::arg("instructions"),
+          py::arg("hidden_states"),
+          py::arg("q_post_rope"),
+          py::arg("k_cache"),
+          py::arg("v_cache"),
+          py::arg("attn_out"),
+          py::arg("silu_out"),
+          py::arg("logits"),
+          py::arg("attn_rms_out"),
+          py::arg("mlp_rms_out"),
+          py::arg("lm_head_rms_out"),
+          py::arg("down_partials"),
+          py::arg("attn_norm_weights"),
+          py::arg("qkv_weights"),
+          py::arg("rope_cos"),
+          py::arg("rope_sin"),
+          py::arg("o_proj_weights"),
+          py::arg("mlp_norm_weights"),
+          py::arg("up_proj_weights"),
+          py::arg("gate_proj_weights"),
+          py::arg("down_proj_weights"),
+          py::arg("lm_head_norm_weights"),
+          py::arg("lm_head_weights"),
+          py::arg("Bar"),
+          py::arg("decode_state"),
+          py::arg("host_position"),
+          py::arg("position_ids"),
+          py::arg("active_mask"),
+          py::arg("batch_size"),
+          py::arg("max_seq_len"),
+          py::arg("attn_scale"),
+          py::arg("rms_norm_eps"),
+          py::arg("stream") = py::none(),
+          py::arg("embed_tokens") = py::none(), py::arg("output_tokens") = py::none(),
+          py::arg("argmax_vals") = py::none(), py::arg("argmax_idxs") = py::none(),
+          py::arg("step_sync") = py::none(), py::arg("prompt_len") = 0, py::arg("num_steps") = 0);
 }

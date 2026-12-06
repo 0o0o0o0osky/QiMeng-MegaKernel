@@ -1,157 +1,105 @@
-// Qwen1.5-MoE A100: router softmax + topk (opcode 9). Waits for all Router_GEMV (op8), then
-// softmax(router_logits_buf) → topk(4) → expert_indices/weights. Sets barrier row 8 = 1.
-#include "globals.cuh"
-#include "qwen_moe_config.cuh"
-#include "kernel_config.cuh"
-#include "instruction_list.cuh"
-#include "utils.cuh"
+#pragma once
 
-#include <cute/tensor.hpp>
+#include <math_constants.h>
 
-namespace megakernel {
+#include "include/barrier.cuh"
 
-using namespace cute;
+// ============================================================================
+// Opcode 9 — Router_SoftmaxTopK
+//   ins = [9, layer]
+//
+// Warp 0 computes max-shifted FP32 softmax over 60 logits and selects top-4
+// probabilities (smaller index wins on ties; norm_topk_prob = false).
+// ============================================================================
 
-constexpr int ROUTER_NUM_EXPERT_BLOCKS = 60;  // fixed 60 router workers
+namespace qwen_moe {
 
-struct RouterSoftmaxTopKSmem {
-    alignas(128) float logits[QwenMoeConfig::NUM_EXPERTS];
-    alignas(128) float reduction_workspace[KernelConfig::NUM_WARPS];
-};
+template <class Config, class Step>
+struct RouterSoftmaxTopkOp {
+    static constexpr int opcode = RouterTopk;
+    static constexpr bool publishes_barrier = false;
 
-__device__ __forceinline__ void router_softmax_topk(
-    QwenGlobals& g,
-    SmemLayout&   smem
-) {
-    struct ParsedInstruction {
-        int layer_idx;
-        __device__ __forceinline__ explicit ParsedInstruction(const int32_t* inst) {
-            layer_idx = inst[1];
-        }
+    static_assert(kNumExperts <= 64, "One warp handles at most 64 experts (2/lane)");
+
+    struct scratchpad {
+        unsigned char dummy;
     };
 
-    ParsedInstruction inst(smem.instruction);
-    int tid       = threadIdx.x;
-    int warp_id   = tid / 32;
-    int lane_id   = tid % 32;
-    constexpr int NumWarps = KernelConfig::NUM_WARPS;
-    constexpr int NumExperts = QwenMoeConfig::NUM_EXPERTS;
-    constexpr int TopK = QwenMoeConfig::NUM_EXPERTS_PER_TOK;
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char * /*scratch*/) {
+        // Slot 1: Parse + bounds validation
+        const int layer = ins[1];
+        if (unsigned(layer) >= unsigned(kLayers)) {
+            asm volatile("trap;");
+        }
 
-    auto& op_smem = *reinterpret_cast<RouterSoftmaxTopKSmem*>(smem.main_workspace);
+        // Slot 2: Wait for all 60 router logits
+        megakernel::await_count(counter(g, layer, RouterGemv, 0), kNumExperts);
 
-    {
-        constexpr int ROUTER_GEMV_BARRIER_ROW = 7;  // opcode 8 - 1
-        auto barriers = g.get_barrier();
-        const int32_t* bar = &barriers(inst.layer_idx, ROUTER_GEMV_BARRIER_ROW, 0);
-        barrier_wait(bar, ROUTER_NUM_EXPERT_BLOCKS);
-    }
-    __syncthreads();
+        // Slot 4 & 5: Warp-0 FP32 softmax + top-4 selection
+        const int tid = threadIdx.x;
+        if (tid < 32) {
+            const int lane = tid;
+            const int e0 = lane;
+            const int e1 = lane + 32;
+            const bool v0 = e0 < kNumExperts;
+            const bool v1 = e1 < kNumExperts;
 
-    float* logits_in = g.router_logits_buf_ptr;
-    auto t_s_logits = make_tensor(
-        make_smem_ptr(op_smem.logits),
-        make_shape(Int<NumExperts>{}),
-        LayoutRight{}
-    );
-    auto t_s_reduce = make_tensor(
-        make_smem_ptr(op_smem.reduction_workspace),
-        make_shape(Int<NumWarps>{}),
-        LayoutRight{}
-    );
+            const float l0 = v0 ? g.router_logits_buf.raw_ptr[e0] : -CUDART_INF_F;
+            const float l1 = v1 ? g.router_logits_buf.raw_ptr[e1] : -CUDART_INF_F;
 
-    for (int i = tid; i < NumExperts; i += NumWarps * 32) {
-        t_s_logits(i) = logits_in[i];
-    }
-    __syncthreads();
-
-    float max_logit = -1e30f;
-    if (tid < NumExperts) {
-        max_logit = op_smem.logits[tid];
-    }
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) {
-        float v = __shfl_xor_sync(0xffffffff, max_logit, offset);
-        max_logit = fmaxf(max_logit, v);
-    }
-    if (lane_id == 0) {
-        op_smem.reduction_workspace[warp_id] = max_logit;
-    }
-    __syncthreads();
-    if (tid < NumWarps) {
-        max_logit = op_smem.reduction_workspace[tid];
-    } else {
-        max_logit = -1e30f;
-    }
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) {
-        float v = __shfl_xor_sync(0xffffffff, max_logit, offset);
-        max_logit = fmaxf(max_logit, v);
-    }
-    if (tid == 0) {
-        op_smem.reduction_workspace[0] = max_logit;
-    }
-    __syncthreads();
-    max_logit = op_smem.reduction_workspace[0];
-
-    float sum_exp = 0.0f;
-    if (tid < NumExperts) {
-        float v = expf(op_smem.logits[tid] - max_logit);
-        op_smem.logits[tid] = v;
-        sum_exp = v;
-    }
-    sum_exp = block_reduce_sum<NumWarps>(sum_exp, t_s_reduce);
-    if (tid == 0) {
-        op_smem.reduction_workspace[0] = sum_exp;
-    }
-    __syncthreads();
-    float inv_sum = 1.0f / op_smem.reduction_workspace[0];
-
-    if (tid < NumExperts) {
-        op_smem.logits[tid] *= inv_sum;
-    }
-    __syncthreads();
-
-    auto t_expert_indices = g.get_expert_indices();
-    auto t_expert_weights = g.get_expert_weights();
-
-    if (warp_id == 0) {
-        #pragma unroll
-        for (int k = 0; k < TopK; ++k) {
-            float best_val = -1.0f;
-            int best_idx = 0;
-            for (int i = lane_id; i < NumExperts; i += 32) {
-                float v = op_smem.logits[i];
-                if (v > best_val) {
-                    best_val = v;
-                    best_idx = i;
-                }
+            float m = fmaxf(l0, l1);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
             }
-            #pragma unroll
-            for (int offset = 16; offset > 0; offset /= 2) {
-                float v = __shfl_xor_sync(0xffffffff, best_val, offset);
-                int vi = __shfl_xor_sync(0xffffffff, best_idx, offset);
-                if (v > best_val) {
-                    best_val = v;
-                    best_idx = vi;
-                }
+
+            const float x0 = v0 ? expf(l0 - m) : 0.0f;
+            const float x1 = v1 ? expf(l1 - m) : 0.0f;
+            float denom = x0 + x1;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                denom += __shfl_xor_sync(0xffffffffu, denom, off);
             }
-            if (lane_id == 0) {
-                t_expert_indices(k) = static_cast<int64_t>(best_idx);
-                t_expert_weights(k) = best_val;
-                op_smem.logits[best_idx] = -1.0f;
+
+            float p0 = v0 ? (x0 / denom) : -1.0f;
+            float p1 = v1 ? (x1 / denom) : -1.0f;
+
+            const int i0 = e0;
+            const int i1 = e1;
+#pragma unroll
+            for (int k = 0; k < kExpertsPerTok; ++k) {
+                float bv = p0;
+                int bi = i0;
+                if (p1 > bv || (p1 == bv && i1 < bi)) {
+                    bv = p1;
+                    bi = i1;
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                if (lane == 0) {
+                    g.expert_indices.raw_ptr[k] = static_cast<int64_t>(bi);
+                    g.expert_weights.raw_ptr[k] = bv;
+                }
+                if (i0 == bi) p0 = -1.0f;
+                if (i1 == bi) p1 = -1.0f;
+            }
+
+            // Slot 6: Same lane owns writes and release publication
+            if (lane == 0) {
+                megakernel::publish_count_lane(counter(g, layer, RouterTopk, 0), 1);
             }
         }
+        __syncthreads();
+        return 0;
     }
-    __syncthreads();
+};
 
-    if (tid == 0) {
-        constexpr int ROUTER_SOFTMAX_BARRIER_ROW = 8;  // opcode 9 - 1
-        auto barriers = g.get_barrier();
-        barrier_publish(
-            &barriers(inst.layer_idx, ROUTER_SOFTMAX_BARRIER_ROW, 0), 1
-        );
-    }
-}
-
-}  // namespace megakernel
+}  // namespace qwen_moe

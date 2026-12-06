@@ -1,52 +1,28 @@
-"""Instruction definitions for Qwen3 0.6B A100 single-batch decode."""
+"""Instruction definitions for Qwen3 0.6B A100 decode."""
+from qimeng_megakernel.models.instruction import Instruction
 from dataclasses import dataclass
 
-from qimeng_megakernel.models.instruction import Instruction
 from ..model_config import Qwen3Config
-
 
 TILE_M_GRANULARITY = 1
 TILE_N_GRANULARITY = 16
 RMS_QKV_BLOCK_SIZE = TILE_N_GRANULARITY
+OPROJ_BLOCK_SIZE = 4
 
-# Raw Q/K/V readiness is partitioned by the dependency group consumed by one
-# KV-head SplitKV family.  This avoids making unrelated groups contend on one
-# counter while preserving the ordinary (row, slot, expected) accounting.
-QKV_RAW_READY_SLOT_BASE = 0
-QKV_RAW_READY_SLOTS = Qwen3Config.num_key_value_heads
-ATTENTION_PREPARED_SLOT_BASE = QKV_RAW_READY_SLOT_BASE + QKV_RAW_READY_SLOTS
+# Attention Op2 keeps QKNorm+RoPE/cache preparation inside the attention opcode,
+# and partial zero publishes the prepared queries and current KV globally.
 ATTENTION_PREPARE_PRODUCER_PARTIAL = 0
 ATTENTION_REDUCTION_WORKSPACE_CAPACITY = 16
 
-QKV_BLOCKS_PER_HEAD = Qwen3Config.head_dim // RMS_QKV_BLOCK_SIZE
-QKV_GQA_GROUP = Qwen3Config.num_attention_heads // Qwen3Config.num_key_value_heads
-QKV_RAW_BLOCKS_PER_GROUP = (QKV_GQA_GROUP + 2) * QKV_BLOCKS_PER_HEAD
-assert Qwen3Config.head_dim % RMS_QKV_BLOCK_SIZE == 0
-assert Qwen3Config.num_attention_heads % Qwen3Config.num_key_value_heads == 0
-
-
-def qkv_raw_group_for_block(block_idx: int) -> int:
-    """Map a block in concatenated [Q, K, V] output order to its KV group."""
-    q_blocks = Qwen3Config.num_attention_heads * QKV_BLOCKS_PER_HEAD
-    kv_blocks = Qwen3Config.num_key_value_heads * QKV_BLOCKS_PER_HEAD
-    total_blocks = q_blocks + 2 * kv_blocks
-    if not 0 <= block_idx < total_blocks:
-        raise ValueError(f"QKV raw block {block_idx} is outside [0, {total_blocks})")
-    if block_idx < q_blocks:
-        q_head_idx = block_idx // QKV_BLOCKS_PER_HEAD
-        return q_head_idx // QKV_GQA_GROUP
-    if block_idx < q_blocks + kv_blocks:
-        return (block_idx - q_blocks) // QKV_BLOCKS_PER_HEAD
-    return (block_idx - q_blocks - kv_blocks) // QKV_BLOCKS_PER_HEAD
-
-# Route-selected exact split-K profile.  Two 1536-column buckets fit the A100
-# single-CTA SMEM budget and halve residual atomic contributions versus 4x768.
-NUM_DOWNPROJ_SPLIT_K = 2
-SPLIT_K_GRANULARITY = 1536
-UPGATE_SIGNAL_BUCKETS = NUM_DOWNPROJ_SPLIT_K
+# A DownProj tile owns the full K reduction and four independent outputs.
+DOWNPROJ_BLOCK_SIZE = 4
+NUM_DOWNPROJ_SPLIT_K = 1
+SPLIT_K_GRANULARITY = Qwen3Config.intermediate_size
 UPGATE_BLOCKS_PER_SIGNAL_BUCKET = SPLIT_K_GRANULARITY // TILE_N_GRANULARITY
-assert SPLIT_K_GRANULARITY % TILE_N_GRANULARITY == 0
 
+# Mirrors the opcode-to-row mapping in decode_kernel/instruction_list.cuh. Only the
+# seven opcodes in this instruction layout may be mapped; validating the bounds keeps
+# malformed instructions from silently indexing an unrelated barrier row.
 FIRST_OPCODE = 1
 LAST_OPCODE = 7
 
@@ -64,7 +40,12 @@ def BARRIER_ROW(opcode: int) -> int:
 
 @dataclass
 class RMS_QKVProj_GEMV(Instruction):
-    """RMSNorm + QKV GEMV into ``qkv_raw`` in 16-element output blocks."""
+    """RMSNorm + QKV GEMV into ``qkv_raw``.
+
+    ``tile_N_start_idx`` and ``tile_N_end_idx`` serialize as a half-open range of
+    ``RMS_QKV_BLOCK_SIZE``-element output blocks. Q/K norm, RoPE, and KV writes
+    belong to the following attention instruction, matching the native pipeline.
+    """
 
     layer_idx: int
     tile_M_idx: int
@@ -82,15 +63,16 @@ class RMS_QKVProj_GEMV(Instruction):
         return (DownProj_GEMV_Residual.opcode(),)
 
 
-RMS_QKVProj_GEMV_RoPE = RMS_QKVProj_GEMV
-
-
 @dataclass
 class DecodeAttentionSplitKV(Instruction):
-    """One KV head, its two-Q-head GQA group, and one SplitKV partial."""
+    """Decode attention over one KV head and its two-Q-head GQA group.
+
+    ``attention_head_idx`` is the first Q head in the group and is therefore
+    always even for Qwen3 0.6B.  The serialized field layout is unchanged.
+    """
 
     layer_idx: int
-    kv_head_idx: int
+    attention_head_idx: int
     num_partials: int
     partial_idx: int
 
@@ -123,13 +105,15 @@ class DecodeAttentionReduction(Instruction):
 
 @dataclass
 class OProj_GEMV_Residual(Instruction):
+    """o proj gemv residual."""
+
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
     tile_N_end_idx: int
     reduction_block_idx: int
     tile_M_granularity: int = TILE_M_GRANULARITY
-    tile_N_granularity: int = TILE_N_GRANULARITY
+    tile_N_granularity: int = OPROJ_BLOCK_SIZE
 
     @classmethod
     def opcode(cls) -> int:
@@ -142,6 +126,8 @@ class OProj_GEMV_Residual(Instruction):
 
 @dataclass
 class RMS_UpGateProj_GEMV_SiLU(Instruction):
+    """rmsnorm + up gate proj gemv + silu."""
+
     layer_idx: int
     tile_M_idx: int
     tile_N_block_idxs: list[int]
@@ -159,13 +145,15 @@ class RMS_UpGateProj_GEMV_SiLU(Instruction):
 
 @dataclass
 class DownProj_GEMV_Residual(Instruction):
+    """Down proj GEMV residual over the complete intermediate dimension."""
+
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
     tile_N_end_idx: int
     split_K_idx: int
     tile_M_granularity: int = TILE_M_GRANULARITY
-    tile_N_granularity: int = TILE_N_GRANULARITY
+    tile_N_granularity: int = DOWNPROJ_BLOCK_SIZE
     split_K_granularity: int = SPLIT_K_GRANULARITY
 
     @classmethod

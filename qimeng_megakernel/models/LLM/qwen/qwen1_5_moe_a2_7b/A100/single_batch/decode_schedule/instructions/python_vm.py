@@ -1,557 +1,641 @@
-"""PyVM reference for the A100 single-batch opcodes and barrier behavior."""
+"""PyVM handlers for Qwen1.5-MoE-A2.7B A100 single-batch decode.
+
+Opcodes 1-4 implement attention, opcode 7 implements LM head, and opcodes
+8-14 implement the MoE block. Expected barrier counts come from
+``model_config.barrier_expected_table()``. Router math and routed accumulation
+stay fp32; shared split-K accumulation follows the bf16 buffer ABI.
+"""
+
+from __future__ import annotations
+
 import math
+import os
 
 import torch
 import torch.nn.functional as F
-from einops import einsum
 from torch import Tensor
-from qimeng_megakernel.models.instruction import Instruction
 
 from ..globs import Globals
-from ..model_config import QwenMoeConfig
+from ..model_config import (
+    BARRIER_ROW_ATTN_PARTIAL,
+    BARRIER_ROW_ATTN_REDUCTION,
+    BARRIER_ROW_COMBINE_COMMIT,
+    BARRIER_ROW_O_PROJ,
+    BARRIER_ROW_QKV_ROPE,
+    BARRIER_ROW_ROUTED_DOWNPROJ,
+    BARRIER_ROW_ROUTED_UPGATE,
+    BARRIER_ROW_ROUTER_GEMV,
+    BARRIER_ROW_ROUTER_TOPK,
+    BARRIER_ROW_SHARED_DOWNPROJ,
+    BARRIER_ROW_SHARED_UPGATE,
+    BARRIER_SLOT_K_BASE,
+    BARRIER_SLOT_NORMED_HIDDEN,
+    BARRIER_SLOT_ROUTER_LOGITS,
+    BARRIER_SLOT_V_BASE,
+    QwenMoeConfig,
+    barrier_expected_table,
+    select_num_partials,
+)
 from .instruction_defs import (
-    RMS_QKVProj_GEMV_RoPE,
-    DecodeAttentionSplitKV,
+    TILE_N_GRANULARITY,
     DecodeAttentionReduction,
+    DecodeAttentionSplitKV,
+    MoE_Combine_Commit,
     OProj_GEMV_Residual,
+    RMS_LMHead_GEMV,
+    RMS_QKVProj_GEMV_RoPE,
+    RoutedExpert_DownProj,
+    RoutedExpert_UpGate_SiLU,
     Router_GEMV,
     Router_SoftmaxTopK,
-    SharedExpert_UpGate_SiLU,
     SharedExpert_DownProj,
-    RoutedExpert_UpGate_SiLU,
-    RoutedExpert_DownProj,
-    MoE_Combine_Commit,
-    RMS_LMHead_GEMV,
-    TILE_N_GRANULARITY,
-    SPLIT_K_GRANULARITY_SHARED,
-    NUM_DOWNPROJ_SPLIT_K_SHARED,
+    SharedExpert_UpGate_SiLU,
 )
 
-NUM_HIDDEN_BLOCKS = QwenMoeConfig.hidden_size // TILE_N_GRANULARITY
-NUM_MOE_INTERMEDIATE_BLOCKS = QwenMoeConfig.moe_intermediate_size // TILE_N_GRANULARITY
-NUM_ROUTED_UPGATE_BLOCKS = QwenMoeConfig.num_experts_per_tok * NUM_MOE_INTERMEDIATE_BLOCKS
-NUM_ROUTED_DOWNPROJ_BLOCKS = QwenMoeConfig.num_experts_per_tok * NUM_HIDDEN_BLOCKS
-NUM_SHARED_DOWNPROJ_ACCUM_BLOCKS = NUM_DOWNPROJ_SPLIT_K_SHARED * NUM_HIDDEN_BLOCKS
-COMBINE_DONE_VALUE = NUM_HIDDEN_BLOCKS
+#: Barrier counts shared by the scheduler and PyVM handlers.
+EXPECTED = barrier_expected_table()
+
+#: Reading a barrier counter forces a device sync, so spin checks in a full decode
+#: step add host overhead. Enabled by default; set QWEN_MOE_A2_7B_PYVM_BARRIER_CHECKS=0
+#: to run the handlers without wait checks (barrier signals are always written).
+BARRIER_CHECKS = os.environ.get(
+    "QWEN_MOE_A2_7B_PYVM_BARRIER_CHECKS", "1"
+).strip().lower() not in {"0", "false", "no", "off"}
 
 
-def _prev_barrier_row(instruction: Instruction) -> int:
-    p = instruction.prev_opcode()
-    return (p[0] - 1) if isinstance(p, tuple) else (p - 1)
+# ---------------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------------
 
 
-def _range_from_idx(idx: int, granularity: int):
-    start = granularity * idx
-    end = start + granularity
-    return start, end
+def _bar(globs: Globals, layer_idx: int, row: int) -> Tensor:
+    return globs.barriers[layer_idx, row]
 
 
-def _range_from_span(start_idx: int, end_idx: int, granularity: int):
-    start = granularity * start_idx
-    end = granularity * end_idx
-    return start, end
+def _wait(globs: Globals, layer_idx: int, row: int, slot: int, expected: int, what: str) -> None:
+    """PyVM stand-in for the megakernel spin-wait.
+
+    Instructions are executed in the scheduler's (topological) emission order, so the
+    dependency is satisfied by construction; the counter is asserted to prove the
+    schedule and handlers agree on the configured dependency count.
+    """
+    if not BARRIER_CHECKS:
+        return
+    actual = int(globs.barriers[layer_idx, row, slot].item())
+    assert actual == expected, (
+        f"{what}: barriers[{layer_idx}, {row}, {slot}] = {actual} != {expected}"
+    )
 
 
-def _gemv_range(
-    mat: Tensor,
-    vec: Tensor,
-    out_start: int,
-    out_end: int,
-    in_start: int | None = None,
-    in_end: int | None = None,
-):
-    vec = vec.reshape(-1).to(mat.dtype)
-    if in_start is not None and in_end is not None:
-        mat = mat[out_start:out_end, in_start:in_end]
-        vec = vec[in_start:in_end]
-    else:
-        mat = mat[out_start:out_end]
-    return torch.matmul(mat, vec)
+def _elems(start_block: int, end_block: int, granularity: int = TILE_N_GRANULARITY):
+    """[block_start, block_end) -> [element_start, element_end)."""
+    return start_block * granularity, end_block * granularity
 
 
 def _gemv(mat: Tensor, vec: Tensor) -> Tensor:
-    """Match the fused linear reference's fp32 accumulation for a row slice."""
-    return torch.matmul(mat, vec.reshape(-1).to(mat.dtype))
+    """`F.linear(vec, mat)` for one row slice of `mat`.
+
+    Kept as a real matmul (not `(mat * vec).sum(-1)`) so the accumulator stays fp32 and a
+    row slice is numerically identical to the corresponding slice of the fused
+    `F.linear` over the full matrix -- rows of a GEMV are independent.
+    """
+    return torch.matmul(mat, vec.to(mat.dtype))
 
 
-def _rms_norm(inp: Tensor, weight: Tensor, eps: float):
+def _rms_norm(inp: Tensor, weight: Tensor, eps: float) -> Tensor:
+    """Identical to `fused/operations.py::_rms_norm` (fp32 variance, cast back, scale)."""
     input_dtype = inp.dtype
-    inp = inp.to(torch.float32)
-    variance = inp.pow(2).mean(-1, keepdim=True)
-    inp = inp * torch.rsqrt(variance + eps)
-    return weight * inp.to(input_dtype)
+    x = inp.to(torch.float32)
+    variance = x.pow(2).mean(-1, keepdim=True)
+    x = x * torch.rsqrt(variance + eps)
+    return weight * x.to(input_dtype)
 
 
 def _rotate_half_interleaved(x: Tensor) -> Tensor:
     x1 = x[..., ::2]
     x2 = x[..., 1::2]
-    stacked = torch.stack((-x2, x1), dim=-1)
-    return stacked.view_as(x)
+    return torch.stack((-x2, x1), dim=-1).view_as(x)
 
 
-def _apply_rotary_pos_emb_interleaved(
-    q: Tensor, k: Tensor, cos: Tensor, sin: Tensor, unsqueeze_dim: int = 1
-):
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
-    q_embed = (q * cos) + (_rotate_half_interleaved(q) * sin)
-    k_embed = (k * cos) + (_rotate_half_interleaved(k) * sin)
-    return q_embed, k_embed
+def _apply_rope_interleaved(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    """Interleaved RoPE on a head-aligned slice.
+
+    Pairs are (2i, 2i+1), so restricting to any slice that starts at an even offset and
+    stays inside one head gives exactly the corresponding slice of the full-head result.
+    Tiles are 16 wide and head_dim is 128, so every tile satisfies that.
+    """
+    return (x * cos) + (_rotate_half_interleaved(x) * sin)
 
 
-# --------- Attention (1-4) ---------
+# ---------------------------------------------------------------------------------
+# opcode 1 -- RMS_QKVProj_GEMV_RoPE
+# ---------------------------------------------------------------------------------
 
 
-def rms_qkvproj_gemv_rope(globs: Globals, instruction: RMS_QKVProj_GEMV_RoPE) -> None:
-    layer_idx = instruction.layer_idx
+def rms_qkvproj_gemv_rope(globs: Globals, ins: RMS_QKVProj_GEMV_RoPE) -> None:
+    """RMSNorm + QKV GEMV + bias + interleaved RoPE -> q_post_rope / k_cache / v_cache.
+
+    Waits (layer > 0): `barriers[L-1, 13, 0] == 128` (previous layer committed).
+    Signals: `barriers[L, 0, block // 8] += 1` per output tile block.
+    """
+    layer_idx = ins.layer_idx
     if layer_idx > 0:
-        op_barriers = globs.barriers[layer_idx - 1, _prev_barrier_row(instruction)]
-        expected = COMBINE_DONE_VALUE
-        actual = op_barriers[0].item() if op_barriers.dim() > 0 else op_barriers.item()
-        assert actual == expected, (
-            f"layer {layer_idx}: prev-layer MoE combine barrier {actual} != {expected}"
+        _wait(
+            globs,
+            layer_idx - 1,
+            BARRIER_ROW_COMBINE_COMMIT,
+            0,
+            EXPECTED["op1@row13.slot0"],
+            "op1 prev-layer MoE combine",
         )
+
+    cfg = QwenMoeConfig
+    head_dim = cfg.head_dim
+    k_start = cfg.num_attention_heads * head_dim
+    v_start = k_start + cfg.num_key_value_heads * head_dim
+    g = ins.tile_N_granularity
+    blocks_per_head = head_dim // g
+    pos_id = int(globs.position_id) if globs.position_id is not None else 0
 
     post_ln = _rms_norm(
         globs.hidden_states.reshape(-1),
         globs.attn_norm_weights[layer_idx],
-        eps=QwenMoeConfig.rms_norm_eps,
+        eps=cfg.rms_norm_eps,
     )
-    post_ln_flat = post_ln.reshape(-1)
-    start, end = _range_from_span(
-        instruction.tile_N_start_idx,
-        instruction.tile_N_end_idx,
-        instruction.tile_N_granularity,
-    )
-    pos_id = int(globs.position_id) if globs.position_id is not None else 0
-    k_start = QwenMoeConfig.num_attention_heads * QwenMoeConfig.head_dim
-    v_start = k_start + QwenMoeConfig.num_key_value_heads * QwenMoeConfig.head_dim
-    barriers = globs.barriers[instruction.layer_idx, instruction.opcode() - 1]
-    head_dim = QwenMoeConfig.head_dim
-    blocks_per_head = head_dim // instruction.tile_N_granularity
 
-    chunk_start = start
-    while chunk_start < end:
-        chunk_end_cand = min(chunk_start + instruction.tile_N_granularity, end)
-        if chunk_start < k_start:
-            seg_mode = "q"
-            chunk_end = min(chunk_end_cand, k_start)
-            head_end = (chunk_start // head_dim + 1) * head_dim
-            chunk_end = min(chunk_end, head_end)
-        elif chunk_start < v_start:
-            seg_mode = "k"
-            chunk_end = min(chunk_end_cand, v_start)
-            head_end = (chunk_start // head_dim + 1) * head_dim
-            chunk_end = min(chunk_end, head_end)
-        else:
-            seg_mode = "v"
-            chunk_end = chunk_end_cand
-        chunk_len = chunk_end - chunk_start
+    n_start, n_end = _elems(ins.tile_N_start_idx, ins.tile_N_end_idx, g)
+    weight = globs.qkv_weights[layer_idx][n_start:n_end]
+    out = _gemv(weight, post_ln)
+    if globs.qkv_bias is not None:
+        out = out + globs.qkv_bias[layer_idx].reshape(-1)[n_start:n_end].to(out.dtype)
 
-        weight_chunk = globs.qkv_weights[layer_idx, chunk_start:chunk_end]
-        if globs.qkv_bias is not None:
-            if globs.qkv_bias.dim() == 2:
-                bias_chunk = globs.qkv_bias[layer_idx, chunk_start:chunk_end].to(
-                    weight_chunk.dtype
+    cos = globs.rope_cos[pos_id]
+    sin = globs.rope_sin[pos_id]
+    bar = _bar(globs, layer_idx, BARRIER_ROW_QKV_ROPE)
+
+    for block_idx in range(ins.tile_N_start_idx, ins.tile_N_end_idx):
+        s = block_idx * g
+        e = s + g
+        chunk = out[s - n_start : e - n_start]
+        if s < k_start:
+            off = s % head_dim
+            globs.q_post_rope.reshape(-1)[s:e] = _apply_rope_interleaved(
+                chunk, cos[off : off + g], sin[off : off + g]
+            ).to(globs.q_post_rope.dtype)
+        elif s < v_start:
+            in_k = s - k_start
+            kv_head, off = divmod(in_k, head_dim)
+            globs.k_cache[layer_idx, 0, pos_id, kv_head, off : off + g] = (
+                _apply_rope_interleaved(chunk, cos[off : off + g], sin[off : off + g]).to(
+                    globs.k_cache.dtype
                 )
-            else:
-                block_idx = chunk_start // instruction.tile_N_granularity
-                bias_chunk = globs.qkv_bias[layer_idx, block_idx].to(
-                    weight_chunk.dtype
-                )[:chunk_len]
-            out = F.linear(post_ln_flat, weight_chunk, bias_chunk.reshape(-1))
-        else:
-            out = F.linear(post_ln_flat, weight_chunk)
-
-        if seg_mode in ["q", "k"]:
-            full_head = torch.zeros(
-                1, head_dim, device=globs.hidden_states.device, dtype=out.dtype
-            )
-            head_segment = chunk_start % head_dim
-            full_head_start = head_segment
-            full_head_end = full_head_start + chunk_len
-            full_head[:, full_head_start:full_head_end] = out.view(1, -1)
-            full_head_with_rope, _ = _apply_rotary_pos_emb_interleaved(
-                q=full_head,
-                k=full_head,
-                cos=globs.rope_cos[pos_id],
-                sin=globs.rope_sin[pos_id],
-                unsqueeze_dim=0,
-            )
-            out = full_head_with_rope[:, full_head_start:full_head_end].view(-1)
-
-        if seg_mode == "q":
-            globs.q_post_rope.reshape(-1)[chunk_start:chunk_end] = out.to(
-                globs.q_post_rope.dtype
-            )
-        elif seg_mode == "k":
-            start_in_k = chunk_start - k_start
-            kv_head = start_in_k // head_dim
-            in_head = start_in_k % head_dim
-            globs.k_cache[layer_idx, 0, pos_id, kv_head, in_head : in_head + chunk_len] = (
-                out.to(globs.k_cache.dtype)
             )
         else:
-            start_in_v = chunk_start - v_start
-            kv_head = start_in_v // head_dim
-            in_head = start_in_v % head_dim
-            globs.v_cache[layer_idx, 0, pos_id, kv_head, in_head : in_head + chunk_len] = (
-                out.to(globs.v_cache.dtype)
+            in_v = s - v_start
+            kv_head, off = divmod(in_v, head_dim)
+            globs.v_cache[layer_idx, 0, pos_id, kv_head, off : off + g] = chunk.to(
+                globs.v_cache.dtype
             )
-
-        block_start_idx = chunk_start // instruction.tile_N_granularity
-        block_end_idx = (
-            chunk_end + instruction.tile_N_granularity - 1
-        ) // instruction.tile_N_granularity
-        for block_idx in range(block_start_idx, block_end_idx):
-            barriers[block_idx // blocks_per_head] += 1
-        chunk_start = chunk_end
+        # Slot layout: Q heads 0..15, K heads 16..31, V heads 32..47 (48 slots of 8 tiles).
+        bar[block_idx // blocks_per_head] += 1
 
 
-def decode_attention_split_kv(globs: Globals, instruction: DecodeAttentionSplitKV) -> None:
-    op_barriers = globs.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    blocks_per_head = QwenMoeConfig.head_dim // TILE_N_GRANULARITY
-    gqa_ratio = QwenMoeConfig.num_attention_heads // QwenMoeConfig.num_key_value_heads
-    for i in range(gqa_ratio):
-        assert op_barriers[instruction.kv_head_idx * gqa_ratio + i] == blocks_per_head
-    assert op_barriers[QwenMoeConfig.num_attention_heads + instruction.kv_head_idx] == blocks_per_head
-    assert (
-        op_barriers[
-            QwenMoeConfig.num_attention_heads
-            + QwenMoeConfig.num_key_value_heads
-            + instruction.kv_head_idx
-        ]
-        == blocks_per_head
+# ---------------------------------------------------------------------------------
+# opcode 2 -- DecodeAttentionSplitKV
+# ---------------------------------------------------------------------------------
+
+
+def decode_attention_split_kv(globs: Globals, ins: DecodeAttentionSplitKV) -> None:
+    """Compute one SplitKV shard or write final BF16 attention for P=1."""
+    cfg = QwenMoeConfig
+    layer_idx = ins.layer_idx
+    kv_head_idx = ins.kv_head_idx
+    gqa = cfg.num_attention_heads // cfg.num_key_value_heads  # MHA -> 1
+
+    seq_len = (int(globs.position_id) if globs.position_id is not None else 0) + 1
+    active_parts = min(ins.num_partials, select_num_partials(seq_len))
+    if not 0 <= ins.partial_idx < ins.num_partials:
+        raise ValueError("invalid SplitKV partial index")
+    if ins.partial_idx >= active_parts:
+        return
+
+    for i in range(gqa):
+        _wait(
+            globs, layer_idx, BARRIER_ROW_QKV_ROPE, kv_head_idx * gqa + i,
+            EXPECTED["op2@row0.q_head"], "op2 Q head",
+        )
+    _wait(
+        globs, layer_idx, BARRIER_ROW_QKV_ROPE, BARRIER_SLOT_K_BASE + kv_head_idx,
+        EXPECTED["op2@row0.k_head"], "op2 K head",
+    )
+    _wait(
+        globs, layer_idx, BARRIER_ROW_QKV_ROPE, BARRIER_SLOT_V_BASE + kv_head_idx,
+        EXPECTED["op2@row0.v_head"], "op2 V head",
     )
 
-    kv_block_size = QwenMoeConfig.attn_kv_block_size
-    seq_len = int(globs.position_id) + 1 if globs.position_id is not None else 1
-    layer_idx = instruction.layer_idx
-    kv_head_idx = instruction.kv_head_idx
+    kv_block_size = cfg.attn_kv_block_size
     total_blocks = math.ceil(seq_len / kv_block_size)
-    blocks_per_partial = math.ceil(total_blocks / instruction.num_partials)
-    start_block = instruction.partial_idx * blocks_per_partial
+    blocks_per_partial = math.ceil(total_blocks / active_parts)
+    start_block = ins.partial_idx * blocks_per_partial
     end_block = min(start_block + blocks_per_partial, total_blocks)
     start_token = start_block * kv_block_size
     end_token = min(end_block * kv_block_size, seq_len)
 
-    head_start = kv_head_idx * gqa_ratio
-    head_end = head_start + gqa_ratio
-    q = globs.q_post_rope.view(QwenMoeConfig.num_attention_heads, -1)[head_start:head_end]
+    head_start = kv_head_idx * gqa
+    head_end = head_start + gqa
+    q = globs.q_post_rope.view(cfg.num_attention_heads, -1)[head_start:head_end]
 
     if end_token <= start_token:
-        # Empty partial: write neutral for reduction (lse = -inf so 2^lse=0, out = 0)
-        dev = globs.hidden_states.device
+        # Empty partial: neutral element for the LSE reduction (2**-inf = 0).
         lse = torch.full(
-            (head_end - head_start,),
-            float("-inf"),
-            device=dev,
-            dtype=torch.float32,
+            (gqa,), float("-inf"), device=q.device, dtype=torch.float32
         )
         out = torch.zeros(
-            head_end - head_start,
-            QwenMoeConfig.head_dim,
-            device=dev,
+            gqa, cfg.head_dim, device=q.device,
             dtype=globs.attn_out_intermediates.dtype,
         )
     else:
-        k = globs.k_cache[layer_idx, 0, start_token:end_token, kv_head_idx, :]
-        v = globs.v_cache[layer_idx, 0, start_token:end_token, kv_head_idx, :]
-        qk = einsum(q.float(), k.float(), "h i, k i -> h k")
-        scaled_qk = qk * (1 / math.sqrt(QwenMoeConfig.head_dim))
-        softmax = torch.softmax(scaled_qk, dim=-1)
-        lse = torch.logsumexp(scaled_qk.float(), dim=-1) / math.log(2)
-        out = einsum(softmax.float(), v.float(), "h k, k o -> h o")
+        k = globs.k_cache[layer_idx, 0, start_token:end_token, kv_head_idx, :].float()
+        v = globs.v_cache[layer_idx, 0, start_token:end_token, kv_head_idx, :].float()
+        scaled_qk = torch.matmul(q.float(), k.transpose(0, 1)) / math.sqrt(cfg.head_dim)
+        probs = torch.softmax(scaled_qk, dim=-1)
+        out = torch.matmul(probs, v)
+        if active_parts == 1:
+            globs.attn_out.view(cfg.num_attention_heads, -1)[head_start:head_end] = out
+            _bar(globs, layer_idx, BARRIER_ROW_ATTN_REDUCTION)[0] += gqa
+            return
+        lse = torch.logsumexp(scaled_qk, dim=-1) / math.log(2)
 
-    if globs.attn_lse_intermediates.dim() == 2:
-        globs.attn_lse_intermediates[head_start:head_end, instruction.partial_idx] = lse
-        globs.attn_out_intermediates[head_start:head_end, instruction.partial_idx, :] = out
-    else:
-        globs.attn_lse_intermediates[0, 0, head_start:head_end, instruction.partial_idx] = lse
-        globs.attn_out_intermediates[0, head_start:head_end, instruction.partial_idx, :] = out
-
-    barriers = globs.barriers[instruction.layer_idx, instruction.opcode() - 1]
-    barriers[head_start:head_end] += 1
-
-
-def decode_attention_reduction(globs: Globals, instruction: DecodeAttentionReduction) -> None:
-    head_start_idx = instruction.head_start_idx
-    op_barriers = globs.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    assert op_barriers[head_start_idx] == instruction.num_partials
-
-    indices_to_reduce = torch.tensor(
-        instruction.reduction_list, dtype=torch.long, device=globs.hidden_states.device
+    globs.attn_lse_intermediates[head_start:head_end, ins.partial_idx] = lse
+    globs.attn_out_intermediates[head_start:head_end, ins.partial_idx, :] = out.to(
+        globs.attn_out_intermediates.dtype
     )
-    size = QwenMoeConfig.attn_reduction_size
-    if globs.attn_lse_intermediates.dim() == 2:
-        lses = globs.attn_lse_intermediates[head_start_idx : head_start_idx + size, indices_to_reduce]
-        outs = globs.attn_out_intermediates[head_start_idx : head_start_idx + size, indices_to_reduce, :]
-    else:
-        lses = globs.attn_lse_intermediates[0, 0, head_start_idx : head_start_idx + size, indices_to_reduce]
-        outs = globs.attn_out_intermediates[0, head_start_idx : head_start_idx + size, indices_to_reduce, :]
+
+    _bar(globs, layer_idx, BARRIER_ROW_ATTN_PARTIAL)[head_start:head_end] += 1
+
+
+# ---------------------------------------------------------------------------------
+# opcode 3 -- DecodeAttentionReduction
+# ---------------------------------------------------------------------------------
+
+
+def decode_attention_reduction(globs: Globals, ins: DecodeAttentionReduction) -> None:
+    """Merge a Q head's SplitKV partials and signal completion to OProj."""
+    cfg = QwenMoeConfig
+    layer_idx = ins.layer_idx
+    size = cfg.attn_reduction_size
+    head_start = ins.head_start_idx
+
+    seq_len = (int(globs.position_id) if globs.position_id is not None else 0) + 1
+    active_parts = min(ins.num_partials, select_num_partials(seq_len))
+    if active_parts == 1:
+        return
+
+    for i in range(size):
+        _wait(
+            globs, layer_idx, BARRIER_ROW_ATTN_PARTIAL, head_start + i,
+            active_parts, "op3 attention partial",
+        )
+
+    indices = ins.reduction_list
+    if len(indices) == ins.num_partials:
+        indices = indices[:active_parts]
+    if not indices or len(indices) > active_parts or any(i < 0 or i >= active_parts for i in indices):
+        raise ValueError("invalid active SplitKV reduction list")
+
+    idx = torch.tensor(
+        indices, dtype=torch.long, device=globs.hidden_states.device
+    )
+    lses = globs.attn_lse_intermediates[head_start : head_start + size][:, idx]
+    outs = globs.attn_out_intermediates[head_start : head_start + size][:, idx, :]
 
     max_lse = torch.max(lses, dim=-1, keepdim=True).values
-    adjusted_factors = (lses - max_lse).exp2()
-    new_denominator = adjusted_factors.sum(dim=-1, keepdim=True)
-    reduced = (outs * adjusted_factors.unsqueeze(-1)).sum(dim=1) / new_denominator
+    factors = (lses - max_lse).exp2()
+    denom = factors.sum(dim=-1, keepdim=True)
+    reduced = (outs * factors.unsqueeze(-1)).sum(dim=1) / denom
 
-    if instruction.is_terminal:
-        globs.attn_out.view(QwenMoeConfig.num_attention_heads, -1)[
-            head_start_idx : head_start_idx + size
+    if ins.is_terminal:
+        globs.attn_out.view(cfg.num_attention_heads, -1)[
+            head_start : head_start + size
         ] = reduced.to(globs.attn_out.dtype)
     else:
-        new_lse = new_denominator.log()
-        output_slot = instruction.output_partial_idx
-        if globs.attn_lse_intermediates.dim() == 2:
-            globs.attn_lse_intermediates[head_start_idx : head_start_idx + size, output_slot] = new_lse.squeeze(-1)
-            globs.attn_out_intermediates[head_start_idx : head_start_idx + size, output_slot, :] = reduced
-        else:
-            globs.attn_lse_intermediates[0, 0, head_start_idx : head_start_idx + size, output_slot] = new_lse.squeeze(-1)
-            globs.attn_out_intermediates[0, head_start_idx : head_start_idx + size, output_slot, :] = reduced
+        slot = ins.output_partial_idx
+        globs.attn_lse_intermediates[head_start : head_start + size, slot] = (
+            denom.log2() + max_lse
+        ).squeeze(-1)
+        globs.attn_out_intermediates[head_start : head_start + size, slot, :] = reduced
 
-    next_op_barriers = globs.barriers[instruction.layer_idx, instruction.opcode() - 1]
-    next_op_barriers[0] += size
+    _bar(globs, layer_idx, BARRIER_ROW_ATTN_REDUCTION)[0] += size
 
 
-def oproj_gemv_residual(globs: Globals, instruction: OProj_GEMV_Residual) -> None:
-    op_barriers = globs.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    assert op_barriers[0] == QwenMoeConfig.num_attention_heads
-    assert instruction.reduction_block_idx == 0
-
-    mat = globs.o_proj_weights[instruction.layer_idx]
-    vec = globs.attn_out.reshape(-1)
-    residual = globs.hidden_states.reshape(-1)
-    in_full = (0, QwenMoeConfig.num_attention_heads * QwenMoeConfig.head_dim)
-    next_op_barriers = globs.barriers[instruction.layer_idx, instruction.opcode() - 1]
-
-    for block_idx in range(instruction.tile_N_start_idx, instruction.tile_N_end_idx):
-        start, end = _range_from_idx(block_idx, instruction.tile_N_granularity)
-        gemv_out = _gemv_range(
-            mat, vec, start, end, in_start=in_full[0], in_end=in_full[1]
-        )
-        # MK does float32 add then truncates to bf16 (single truncation).
-        # Match that: (f32_gemv + f32_residual).to(bf16)
-        residual[start:end] = (gemv_out.to(torch.float32) + residual[start:end].to(torch.float32)).to(residual.dtype)
-        next_op_barriers[0] += 1
+# ---------------------------------------------------------------------------------
+# opcode 4 -- OProj_GEMV_Residual
+# ---------------------------------------------------------------------------------
 
 
-# --------- MoE (8-14) ---------
+def oproj_gemv_residual(globs: Globals, ins: OProj_GEMV_Residual) -> None:
+    """o_proj GEMV + residual into hidden_states.
+
+    Waits: `barriers[L, 2, 0] == 16`.  Signals: `barriers[L, 3, 0] += tile blocks`.
+    """
+    layer_idx = ins.layer_idx
+    _wait(
+        globs, layer_idx, BARRIER_ROW_ATTN_REDUCTION, 0,
+        EXPECTED["op4@row2.slot0"], "op4 attention reduction",
+    )
+    assert ins.reduction_block_idx == 0, "single reduction block for this model"
+
+    n_start, n_end = _elems(ins.tile_N_start_idx, ins.tile_N_end_idx, ins.tile_N_granularity)
+    out = _gemv(globs.o_proj_weights[layer_idx][n_start:n_end], globs.attn_out.reshape(-1))
+    hidden = globs.hidden_states.reshape(-1)
+    # Same rounding as `fused_oproj_gemv_residual` (`hidden_states += out.to(dtype)`).
+    hidden[n_start:n_end] = hidden[n_start:n_end] + out.to(hidden.dtype)
+
+    _bar(globs, layer_idx, BARRIER_ROW_O_PROJ)[0] += (
+        ins.tile_N_end_idx - ins.tile_N_start_idx
+    )
 
 
-def router_gemv(globs: Globals, instruction: Router_GEMV) -> None:
-    op_barriers = globs.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    expected_o_proj_blocks = QwenMoeConfig.hidden_size // TILE_N_GRANULARITY
-    assert op_barriers[0] == expected_o_proj_blocks
+# ---------------------------------------------------------------------------------
+# opcode 8 -- Router_GEMV
+# ---------------------------------------------------------------------------------
+
+
+def router_gemv(globs: Globals, ins: Router_GEMV) -> None:
+    """MLP RMSNorm + router logits for experts [start, end).
+
+    `tile_N_*` counts experts (granularity 1).  The instruction with
+    `write_normed_hidden == 1` additionally publishes `normed_hidden_states` and raises
+    `barriers[L, 7, 1]`.
+
+    Waits: `barriers[L, 3, 0] == 128`.
+    Signals: `barriers[L, 7, 0] += (end - start)`; plus `barriers[L, 7, 1] += 1` once.
+    """
+    layer_idx = ins.layer_idx
+    _wait(
+        globs, layer_idx, BARRIER_ROW_O_PROJ, 0,
+        EXPECTED["op8@row3.slot0"], "op8 o_proj residual",
+    )
 
     normed = _rms_norm(
         globs.hidden_states.reshape(-1),
-        globs.mlp_norm_weights[instruction.layer_idx],
+        globs.mlp_norm_weights[layer_idx],
         eps=QwenMoeConfig.rms_norm_eps,
     )
-    num_experts = QwenMoeConfig.num_experts
-    if globs.router_logits_buf is None or globs.router_logits_buf.shape[0] != num_experts:
-        globs.router_logits_buf = torch.zeros(
-            num_experts, device=normed.device, dtype=torch.float32
-        )
-    logits_buf = globs.router_logits_buf
-    start_e = instruction.tile_N_start_idx * instruction.tile_N_granularity
-    end_e = min(instruction.tile_N_end_idx * instruction.tile_N_granularity, num_experts)
-    router_w = globs.router_weights[instruction.layer_idx]
-    for e in range(start_e, end_e):
-        logits_buf[e] = (router_w[e].float() * normed.float()).sum().item()
-    barriers = globs.barriers[instruction.layer_idx, instruction.opcode() - 1]
-    barriers[0] += end_e - start_e
-    if instruction.write_normed_hidden:
-        globs.normed_hidden_states.copy_(normed.to(globs.normed_hidden_states.dtype))
-        barriers[1] += 1
 
-
-def router_softmax_topk(globs: Globals, instruction: Router_SoftmaxTopK) -> None:
-    op_barriers = globs.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    assert op_barriers[0] == QwenMoeConfig.num_experts, (
-        f"Router_GEMV barrier {op_barriers[0].item()} "
-        f"!= {QwenMoeConfig.num_experts}"
+    e_start = ins.tile_N_start_idx * ins.tile_N_granularity
+    e_end = min(ins.tile_N_end_idx * ins.tile_N_granularity, QwenMoeConfig.num_experts)
+    # Router logits stay fp32 through GEMV and top-k selection.
+    globs.router_logits_buf[e_start:e_end] = torch.matmul(
+        globs.router_weights[layer_idx][e_start:e_end].float(), normed.float()
     )
-    logits_buf = globs.router_logits_buf
-    assert logits_buf is not None and logits_buf.shape[0] == QwenMoeConfig.num_experts
-    probs = F.softmax(logits_buf, dim=-1)
+
+    bar = _bar(globs, layer_idx, BARRIER_ROW_ROUTER_GEMV)
+    bar[BARRIER_SLOT_ROUTER_LOGITS] += e_end - e_start
+    if ins.write_normed_hidden:
+        globs.normed_hidden_states.reshape(-1).copy_(
+            normed.to(globs.normed_hidden_states.dtype)
+        )
+        bar[BARRIER_SLOT_NORMED_HIDDEN] += 1
+
+
+# ---------------------------------------------------------------------------------
+# opcode 9 -- Router_SoftmaxTopK
+# ---------------------------------------------------------------------------------
+
+
+def router_softmax_topk(globs: Globals, ins: Router_SoftmaxTopK) -> None:
+    """fp32 softmax over the 60 router logits -> top-4 slots.  NOT renormalised.
+
+    `norm_topk_prob = False`: the four routing weights are raw probabilities
+    from the full 60-way softmax.
+
+    Waits: `barriers[L, 7, 0] == 60`.  Signals: `barriers[L, 8, 0] += 1`.
+    """
+    layer_idx = ins.layer_idx
+    _wait(
+        globs, layer_idx, BARRIER_ROW_ROUTER_GEMV, BARRIER_SLOT_ROUTER_LOGITS,
+        EXPECTED["op9@row7.slot0"], "op9 router logits",
+    )
+
+    logits = globs.router_logits_buf.reshape(-1)
+    assert logits.dtype == torch.float32, "router_logits_buf must stay fp32"
+    probs = F.softmax(logits, dim=-1)
     top_probs, top_indices = torch.topk(probs, QwenMoeConfig.num_experts_per_tok, dim=-1)
     globs.expert_indices.copy_(top_indices.to(globs.expert_indices.dtype))
     globs.expert_weights.copy_(top_probs.to(globs.expert_weights.dtype))
-    globs.barriers[instruction.layer_idx, instruction.opcode() - 1][0] = 1
+
+    _bar(globs, layer_idx, BARRIER_ROW_ROUTER_TOPK)[0] += 1
 
 
-def shared_expert_upgate_silu(globs: Globals, instruction: SharedExpert_UpGate_SiLU) -> None:
-    if instruction.init_shared_out:
-        globs.shared_out.zero_()
+# ---------------------------------------------------------------------------------
+# opcode 10 -- SharedExpert_UpGate_SiLU
+# ---------------------------------------------------------------------------------
 
-    op_barriers = globs.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    assert op_barriers[1] == 1
+
+def shared_expert_upgate_silu(globs: Globals, ins: SharedExpert_UpGate_SiLU) -> None:
+    """Shared expert gate/up GEMV + SiLU over shared intermediate blocks [start, end).
+
+    Reads `normed_hidden_states` published by opcode 8.
+
+    Waits: `barriers[L, 7, 1] == 1`.  Signals: `barriers[L, 9, 0] += tile blocks`.
+    """
+    layer_idx = ins.layer_idx
+    _wait(
+        globs, layer_idx, BARRIER_ROW_ROUTER_GEMV, BARRIER_SLOT_NORMED_HIDDEN,
+        EXPECTED["op10@row7.slot1"], "op10 normed_hidden_states published",
+    )
 
     normed = globs.normed_hidden_states.reshape(-1)
-    barriers = globs.barriers[instruction.layer_idx, instruction.opcode() - 1]
-    out_buf = globs.shared_expert_silu_out.reshape(-1)
-    for block_idx in range(instruction.tile_N_start_idx, instruction.tile_N_end_idx):
-        start, end = _range_from_idx(block_idx, instruction.tile_N_granularity)
-        gate = _gemv_range(
-            globs.shared_expert_gate_proj_weights[instruction.layer_idx],
-            normed, start, end,
-        )
-        up = _gemv_range(
-            globs.shared_expert_up_proj_weights[instruction.layer_idx],
-            normed, start, end,
-        )
-        out_buf[start:end] = (F.silu(gate.to(torch.float32)) * up.to(torch.float32)).to(out_buf.dtype)
-        barriers[0] += 1
+    n_start, n_end = _elems(ins.tile_N_start_idx, ins.tile_N_end_idx, ins.tile_N_granularity)
+    gate = _gemv(globs.shared_expert_gate_proj_weights[layer_idx][n_start:n_end], normed)
+    up = _gemv(globs.shared_expert_up_proj_weights[layer_idx][n_start:n_end], normed)
+    out = globs.shared_expert_silu_out.reshape(-1)
+    out[n_start:n_end] = (F.silu(gate.float()) * up.float()).to(out.dtype)
 
-
-def shared_expert_downproj(globs: Globals, instruction: SharedExpert_DownProj) -> None:
-    op_barriers = globs.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    expected_blocks = QwenMoeConfig.intermediate_size // instruction.tile_N_granularity
-    assert op_barriers[0] == expected_blocks
-
-    # shared_out was already zeroed by the op9 SM with tile_N_start_idx==0.
-    mat = globs.shared_expert_down_proj_weights[instruction.layer_idx]
-    vec = globs.shared_expert_silu_out.reshape(-1)
-    in_start = instruction.split_K_idx * instruction.split_K_granularity
-    in_end = min(
-        (instruction.split_K_idx + 1) * instruction.split_K_granularity,
-        QwenMoeConfig.intermediate_size,
+    _bar(globs, layer_idx, BARRIER_ROW_SHARED_UPGATE)[0] += (
+        ins.tile_N_end_idx - ins.tile_N_start_idx
     )
-    next_op_barriers = globs.barriers[instruction.layer_idx, instruction.opcode() - 1]
-    shared_out = globs.shared_out.reshape(-1)
-
-    for block_idx in range(instruction.tile_N_start_idx, instruction.tile_N_end_idx):
-        start, end = _range_from_idx(block_idx, instruction.tile_N_granularity)
-        gemv_out = _gemv_range(mat, vec, start, end, in_start, in_end)
-        shared_out[start:end] = (shared_out[start:end].to(torch.float32) + gemv_out.to(torch.float32)).to(shared_out.dtype)
-        next_op_barriers[block_idx] += 1
 
 
-def routed_expert_upgate_silu(globs: Globals, instruction: RoutedExpert_UpGate_SiLU) -> None:
-    op_barriers = globs.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    assert op_barriers[0] == 1  # Router completed
+# ---------------------------------------------------------------------------------
+# opcode 11 -- SharedExpert_DownProj
+# ---------------------------------------------------------------------------------
 
-    if globs.normed_hidden_states is not None:
-        normed = globs.normed_hidden_states.reshape(-1)
-    else:
-        normed = _rms_norm(
-            globs.hidden_states.reshape(-1),
-            globs.mlp_norm_weights[instruction.layer_idx],
-            eps=QwenMoeConfig.rms_norm_eps,
-        )
-    eid = globs.expert_indices[instruction.expert_idx].item()
-    gate_up = globs.expert_gate_up_proj_weights[instruction.layer_idx, eid]
+
+def shared_expert_downproj(globs: Globals, ins: SharedExpert_DownProj) -> None:
+    """Shared expert down_proj, one K slice of 1408 -> one FP32 row in shared_out_partials.
+
+    Waits: `barriers[L, 9, 0] == 352`.
+    Signals: `barriers[L, 10, t] += 1` for every output tile `t` it touches, so each of
+    the 128 slots ends at exactly 4 (one per split-K segment) -- that is what opcode 14
+    spins on.
+    """
+    layer_idx = ins.layer_idx
+    _wait(
+        globs, layer_idx, BARRIER_ROW_SHARED_UPGATE, 0,
+        EXPECTED["op11@row9.slot0"], "op11 shared gate/up/SiLU",
+    )
+
+    k_start = ins.split_K_idx * ins.split_K_granularity
+    k_end = min(k_start + ins.split_K_granularity, QwenMoeConfig.intermediate_size)
+    n_start, n_end = _elems(ins.tile_N_start_idx, ins.tile_N_end_idx, ins.tile_N_granularity)
+
+    mat = globs.shared_expert_down_proj_weights[layer_idx][n_start:n_end, k_start:k_end]
+    vec = globs.shared_expert_silu_out.reshape(-1)[k_start:k_end]
+    globs.shared_out_partials[ins.split_K_idx, n_start:n_end] = _gemv(mat.float(), vec)
+
+    bar = _bar(globs, layer_idx, BARRIER_ROW_SHARED_DOWNPROJ)
+    bar[ins.tile_N_start_idx : ins.tile_N_end_idx] += 1
+
+
+# ---------------------------------------------------------------------------------
+# opcode 12 -- RoutedExpert_UpGate_SiLU
+# ---------------------------------------------------------------------------------
+
+
+def routed_expert_upgate_silu(globs: Globals, ins: RoutedExpert_UpGate_SiLU) -> None:
+    """Routed expert gate/up GEMV + SiLU for ONE top-k slot.
+
+    `ins.expert_idx` is the top-k **slot** 0..3; the physical expert id is
+    `expert_indices[slot]`.  Reads `normed_hidden_states`, writes
+    `routed_silu_buffer[slot, start:end]`.
+
+    Waits: `barriers[L, 8, 0] == 1`.  Signals: `barriers[L, 11, 0] += tile blocks`.
+    """
+    layer_idx = ins.layer_idx
+    _wait(
+        globs, layer_idx, BARRIER_ROW_ROUTER_TOPK, 0,
+        EXPECTED["op12@row8.slot0"], "op12 router top-k",
+    )
+
     mid = QwenMoeConfig.moe_intermediate_size
-    barriers = globs.barriers[instruction.layer_idx, instruction.opcode() - 1]
-    silu_out = globs.silu_out.reshape(-1)
-    routed_silu_buf = globs.routed_silu_buffer
-    if (
-        routed_silu_buf is None
-        or routed_silu_buf.shape[0] != QwenMoeConfig.num_experts_per_tok
-        or routed_silu_buf.shape[1] != QwenMoeConfig.moe_intermediate_size
-        or routed_silu_buf.device != silu_out.device
-        or routed_silu_buf.dtype != silu_out.dtype
-    ):
-        routed_silu_buf = torch.zeros(
-            (QwenMoeConfig.num_experts_per_tok, QwenMoeConfig.moe_intermediate_size),
-            device=silu_out.device,
-            dtype=silu_out.dtype,
-        )
-        globs.routed_silu_buffer = routed_silu_buf
-    block_count = instruction.tile_N_end_idx - instruction.tile_N_start_idx
-    for block_idx in range(instruction.tile_N_start_idx, instruction.tile_N_end_idx):
-        start, end = _range_from_idx(block_idx, instruction.tile_N_granularity)
-        gate_vec = _gemv_range(gate_up[:mid], normed, start, end)
-        up_vec = _gemv_range(gate_up[mid:], normed, start, end)
-        silu_slice = (F.silu(gate_vec.to(torch.float32)) * up_vec.to(torch.float32)).to(
-            silu_out.dtype
-        )
-        # Keep legacy single buffer for debug/tests and write per-expert buffer for op12.
-        silu_out[start:end] = silu_slice
-        routed_silu_buf[instruction.expert_idx, start:end] = silu_slice
-    barriers[0] += block_count
+    eid = int(globs.expert_indices[ins.expert_idx].item())
+    gate_up = globs.expert_gate_up_proj_weights_flat[
+        layer_idx * QwenMoeConfig.num_experts + eid
+    ]
+    normed = globs.normed_hidden_states.reshape(-1)
+    n_start, n_end = _elems(ins.tile_N_start_idx, ins.tile_N_end_idx, ins.tile_N_granularity)
 
+    gate = _gemv(gate_up[n_start:n_end], normed)
+    up = _gemv(gate_up[mid + n_start : mid + n_end], normed)
+    buf = globs.routed_silu_buffer
+    buf[ins.expert_idx, n_start:n_end] = (F.silu(gate.float()) * up.float()).to(buf.dtype)
 
-def routed_expert_downproj(globs: Globals, instruction: RoutedExpert_DownProj) -> None:
-    op_barriers = globs.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    # All routed upgate tile blocks must have completed
-    assert op_barriers[0] == NUM_ROUTED_UPGATE_BLOCKS, (
-        f"RoutedUpGate barrier {op_barriers[0].item()} != {NUM_ROUTED_UPGATE_BLOCKS}"
+    _bar(globs, layer_idx, BARRIER_ROW_ROUTED_UPGATE)[0] += (
+        ins.tile_N_end_idx - ins.tile_N_start_idx
     )
-    eid = int(globs.expert_indices[instruction.expert_idx].item())
-    w = globs.expert_weights[instruction.expert_idx].to(torch.float32)
-    mat = globs.expert_down_proj_weights[instruction.layer_idx, eid].contiguous()
-    routed_silu_buf = globs.routed_silu_buffer
-    if routed_silu_buf is not None:
-        vec = routed_silu_buf[instruction.expert_idx].reshape(-1).contiguous()
-    else:
-        vec = globs.silu_out.reshape(-1).contiguous()
-    routed_out_f32_flat = globs.routed_out_f32.reshape(-1)
-    next_op_barriers = globs.barriers[instruction.layer_idx, instruction.opcode() - 1]
-
-    for block_idx in range(instruction.tile_N_start_idx, instruction.tile_N_end_idx):
-        start, end = _range_from_idx(block_idx, instruction.tile_N_granularity)
-        gemv_out = _gemv_range(mat, vec, start, end)
-        routed_out_f32_flat[start:end] += gemv_out.to(torch.float32) * w
-        next_op_barriers[block_idx] += 1
 
 
-def moe_combine_commit(globs: Globals, instruction: MoE_Combine_Commit) -> None:
-    """Consume complete per-tile fan-in and publish the next hidden state."""
-    layer_idx = instruction.layer_idx
-    shared_barriers = globs.barriers[
-        layer_idx, SharedExpert_DownProj.opcode() - 1
+# ---------------------------------------------------------------------------------
+# opcode 13 -- RoutedExpert_DownProj
+# ---------------------------------------------------------------------------------
+
+
+def routed_expert_downproj(globs: Globals, ins: RoutedExpert_DownProj) -> None:
+    """Routed expert down_proj GEMV x routing weight -> one FP32 row in routed_out_partials.
+
+    Waits: `barriers[L, 11, 0] == 352`.
+    Signals: `barriers[L, 12, t] += 1` per output tile, so each of the 128 slots ends at
+    exactly 4 (one per top-k slot).
+    """
+    layer_idx = ins.layer_idx
+    _wait(
+        globs, layer_idx, BARRIER_ROW_ROUTED_UPGATE, 0,
+        EXPECTED["op13@row11.slot0"], "op13 routed gate/up/SiLU",
+    )
+
+    eid = int(globs.expert_indices[ins.expert_idx].item())
+    weight = globs.expert_weights[ins.expert_idx].float()
+    mat = globs.expert_down_proj_weights_flat[
+        layer_idx * QwenMoeConfig.num_experts + eid
     ]
-    routed_barriers = globs.barriers[
-        layer_idx, RoutedExpert_DownProj.opcode() - 1
-    ]
-    for tile_idx in range(
-        instruction.tile_N_start_idx, instruction.tile_N_end_idx
-    ):
-        assert shared_barriers[tile_idx] == NUM_DOWNPROJ_SPLIT_K_SHARED
-        assert routed_barriers[tile_idx] == QwenMoeConfig.num_experts_per_tok
+    vec = globs.routed_silu_buffer[ins.expert_idx].reshape(-1)
+    n_start, n_end = _elems(ins.tile_N_start_idx, ins.tile_N_end_idx, ins.tile_N_granularity)
 
+    partial = _gemv(mat[n_start:n_end].float(), vec)
+    globs.routed_out_partials[ins.expert_idx, n_start:n_end] = partial * weight
+
+    bar = _bar(globs, layer_idx, BARRIER_ROW_ROUTED_DOWNPROJ)
+    bar[ins.tile_N_start_idx : ins.tile_N_end_idx] += 1
+
+
+# ---------------------------------------------------------------------------------
+# opcode 14 -- MoE_Combine_Commit
+# ---------------------------------------------------------------------------------
+
+
+def moe_combine_commit(globs: Globals, ins: MoE_Combine_Commit) -> None:
+    """Combine the shared and routed branches into hidden_states, one hidden tile.
+
+    Per-tile sequence:
+      1. `gate = sigmoid(dot(shared_expert_gate_weights[L], normed_hidden_states))`
+         -- `shared_expert_gate_weights` is `(L, 1, 2048)`, so `[L]` is `(1, 2048)`.
+      2. spin on `barriers[L, 10, t] >= 4` and `barriers[L, 12, t] >= 4`;
+      3. reduce FP32 partials in slot order and commit the residual in BF16;
+      4. `barriers[L, 13, 0] += 1`.
+
+    Each instruction computes the gate directly from route-owned tensors.
+    """
+    layer_idx = ins.layer_idx
     gate_w = globs.shared_expert_gate_weights[layer_idx].reshape(-1).float()
     normed = globs.normed_hidden_states.reshape(-1).float()
     gate = torch.sigmoid((gate_w * normed).sum())
-    start, end = _range_from_span(
-        instruction.tile_N_start_idx,
-        instruction.tile_N_end_idx,
-        instruction.tile_N_granularity,
-    )
+
+    for t in range(ins.tile_N_start_idx, ins.tile_N_end_idx):
+        _wait(
+            globs, layer_idx, BARRIER_ROW_SHARED_DOWNPROJ, t,
+            EXPECTED["op14@row10.tile"], f"op14 shared split-K tile {t}",
+        )
+        _wait(
+            globs, layer_idx, BARRIER_ROW_ROUTED_DOWNPROJ, t,
+            EXPECTED["op14@row12.tile"], f"op14 routed expert tile {t}",
+        )
+
+    n_start, n_end = _elems(ins.tile_N_start_idx, ins.tile_N_end_idx, ins.tile_N_granularity)
     hidden = globs.hidden_states.reshape(-1)
-    routed = globs.routed_out_f32.reshape(-1)
-    shared = globs.shared_out.reshape(-1)
-    hidden[start:end] = (
-        hidden[start:end].float()
-        + routed[start:end]
-        + gate * shared[start:end].float()
+    s0, s1, s2, s3 = globs.shared_out_partials[:, n_start:n_end].unbind()
+    r0, r1, r2, r3 = globs.routed_out_partials[:, n_start:n_end].unbind()
+    shared = ((s0 + s1) + s2) + s3
+    routed = ((r0 + r1) + r2) + r3
+    hidden[n_start:n_end] = (
+        (hidden[n_start:n_end].float() + routed) + gate * shared
     ).to(hidden.dtype)
-    routed[start:end] = 0.0
-    globs.barriers[layer_idx, instruction.opcode() - 1][0] += (
-        instruction.tile_N_end_idx - instruction.tile_N_start_idx
+
+    _bar(globs, layer_idx, BARRIER_ROW_COMBINE_COMMIT)[0] += (
+        ins.tile_N_end_idx - ins.tile_N_start_idx
     )
 
 
-# --------- LM head (7) ---------
+# ---------------------------------------------------------------------------------
+# opcode 7 -- RMS_LMHead_GEMV  (terminal)
+# ---------------------------------------------------------------------------------
 
 
-def rms_lmhead_gemv(globs: Globals, instruction: RMS_LMHead_GEMV) -> None:
-    op_barriers = globs.barriers[
-        QwenMoeConfig.num_hidden_layers - 1, _prev_barrier_row(instruction)
-    ]
-    assert op_barriers[0].item() == COMBINE_DONE_VALUE
+def rms_lmhead_gemv(globs: Globals, ins: RMS_LMHead_GEMV) -> None:
+    """Final RMSNorm + lm_head GEMV -> logits.
+
+    No `layer_idx` field: opcode 7 always waits on the LAST layer's combine commit.
+    Terminal instruction -- it signals nothing (barrier row 6 stays permanently zero).
+    """
+    _wait(
+        globs, QwenMoeConfig.num_hidden_layers - 1, BARRIER_ROW_COMBINE_COMMIT, 0,
+        EXPECTED["op7@row13.slot0"], "op7 last-layer MoE combine",
+    )
 
     post_ln = _rms_norm(
         globs.hidden_states.reshape(-1),
         globs.lm_head_norm_weights,
         eps=QwenMoeConfig.rms_norm_eps,
     )
-    for block_idx in range(instruction.start_output_block_idx, instruction.end_output_block_idx):
-        start, end = _range_from_idx(block_idx, instruction.tile_N_granularity)
-        out = _gemv(globs.lm_head_weights[start:end], post_ln)
-        globs.logits.reshape(-1)[start:end] = out.to(globs.logits.dtype)
+    n_start, n_end = _elems(
+        ins.start_output_block_idx, ins.end_output_block_idx, ins.tile_N_granularity
+    )
+    n_end = min(n_end, QwenMoeConfig.vocab_size)
+    if n_end <= n_start:
+        return
+    out = _gemv(globs.lm_head_weights[n_start:n_end], post_ln)
+    globs.logits.reshape(-1)[n_start:n_end] = out.to(globs.logits.dtype)
 
 
 INSTRUCTION_TO_HANDLER = {
@@ -568,3 +652,21 @@ INSTRUCTION_TO_HANDLER = {
     MoE_Combine_Commit: moe_combine_commit,
     RMS_LMHead_GEMV: rms_lmhead_gemv,
 }
+
+__all__ = [
+    "INSTRUCTION_TO_HANDLER",
+    "EXPECTED",
+    "BARRIER_CHECKS",
+    "rms_qkvproj_gemv_rope",
+    "decode_attention_split_kv",
+    "decode_attention_reduction",
+    "oproj_gemv_residual",
+    "router_gemv",
+    "router_softmax_topk",
+    "shared_expert_upgate_silu",
+    "shared_expert_downproj",
+    "routed_expert_upgate_silu",
+    "routed_expert_downproj",
+    "moe_combine_commit",
+    "rms_lmhead_gemv",
+]

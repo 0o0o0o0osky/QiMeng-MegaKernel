@@ -1,81 +1,80 @@
-# Llama 3.2 1B Ampere decode kernel.
-# S3 may override MK_MODULE_NAME for its verifier-owned build.
+# Llama-3.2-1B A100 single-batch decode kernel
+#
+# Usage:
+#   eval "$(conda shell.bash hook)" && conda activate qimeng_megakernel
+#   make
+#   make QIMENG_SM80_GEMV_STREAMING=1   # direct ld.global.cs.v4.u32 streaming
+#   make build-watchdog              # enables debug barrier timeout traps (-UNDEBUG)
 
-# Detect build mode from environment or default to RELEASE
-BUILD_MODE ?= RELEASE
-$(info [INFO] Building in $(BUILD_MODE) mode...)
-
-# Paths (optional local overrides belong in uncommitted Makefile.local)
--include Makefile.local
-CUDA_PATH ?= /usr/local/cuda
-CUTLASS_PATH := ../../../../../../../third_party/cutlass
-PYTHON ?= python3
-PYTHON_INCLUDE := $(shell $(PYTHON) -c "import sysconfig; print(sysconfig.get_path('include'))")
-TORCH_PATH := $(shell $(PYTHON) -c "import torch; import os; print(os.path.dirname(torch.__file__))")
-MK_MODULE_NAME ?= qimeng_llama3_2_1b_a100_single_batch_kernel
-EXT_SUFFIX := $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
-
-# Compiler flags
-NVCC := $(CUDA_PATH)/bin/nvcc
-NVCC_FLAGS := -std=c++17 --expt-extended-lambda --expt-relaxed-constexpr \
-              --generate-code=arch=compute_80,code=[compute_80,sm_80] \
-              -Xcompiler -fPIC -D_GLIBCXX_USE_CXX11_ABI=1 \
-              -DMK_MODULE_NAME=$(MK_MODULE_NAME)
-
-CXX := g++
-CXX_FLAGS := -std=c++17 -fPIC -shared -D_GLIBCXX_USE_CXX11_ABI=1 \
-             -DMK_MODULE_NAME=$(MK_MODULE_NAME)
-
-# Build mode specific flags
-ifeq ($(BUILD_MODE),DEBUG)
-    NVCC_FLAGS += -g -G -O0 -lineinfo
-    CXX_FLAGS += -g -O0
+ifdef CUDA_HOME
+NVCC ?= $(CUDA_HOME)/bin/nvcc
 else
-    NVCC_FLAGS += -O3 --use_fast_math -DNDEBUG
-    CXX_FLAGS += -O3 -DNDEBUG
+NVCC ?= nvcc
+endif
+PYTHON ?= python3
+QIMENG_PYTHON ?= $(PYTHON)
+MK_INCLUDE_DIR ?= $(shell $(QIMENG_PYTHON) -c "import pathlib; p=pathlib.Path('.').resolve(); h=[d/'include' for d in (p,*p.parents) if (d/'include'/'megakernel'/'common'/'barrier.cuh').is_file()]; print(h[0] if h else pathlib.Path(__import__('qimeng_megakernel').__file__).resolve().parent/'include')")
+CONDA_ENV ?= qimeng_megakernel
+
+ifndef GPU
+GPU := A100
 endif
 
-# Always add verbose flags
-NVCC_FLAGS += -Xptxas=--verbose -Xptxas=--warn-on-spills
+ifeq ($(GPU),A100)
+  GPU_FLAGS := -arch=sm_80
+else
+  $(error Unsupported GPU=$(GPU); expected A100)
+endif
 
-# Include paths
-INCLUDES := -I$(CUTLASS_PATH)/include \
-            -I$(CUTLASS_PATH)/tools/util/include \
-            -I$(CUDA_PATH)/include \
-            -I$(PYTHON_INCLUDE) \
-            -I$(TORCH_PATH)/include \
-            -I$(TORCH_PATH)/include/torch/csrc/api/include \
-            -I.
+QIMENG_SM80_GEMV_STREAMING ?= 0
 
-# Library paths
-LDFLAGS := -L$(TORCH_PATH)/lib \
-           -Wl,-rpath,$(TORCH_PATH)/lib \
-           -ltorch -ltorch_cpu -ltorch_python -lc10 -lc10_cuda \
-           -L$(CUDA_PATH)/lib64 -lcudart -lcublas
-
-# Dependency generation
-DEPFLAGS := -MMD -MP
-
-# Targets
+MK_MODULE_NAME ?= qimeng_llama3_2_1b_a100_single_batch_kernel
+EXT_SUFFIX := $(shell $(QIMENG_PYTHON) -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
 TARGET := $(MK_MODULE_NAME)$(EXT_SUFFIX)
-OBJS := $(MK_MODULE_NAME).mk.o $(MK_MODULE_NAME).pybind.o
-DEPS := $(OBJS:.o=.d)
+SRC := mk.cu
 
-.PHONY: all clean
+# Resolve repository root (8 levels up).
+QIMENG_ROOT ?= ../../../../../../../..
+QIMENG_PKG_ROOT ?= $(QIMENG_ROOT)/qimeng_megakernel
+SPLITKV_POLICY ?= $(QIMENG_PKG_ROOT)/models/LLM/llama/llama3_2__1b/A100/single_batch/decode_schedule/model_config.py
+POLICY_FLAGS := $(shell $(QIMENG_PYTHON) $(SPLITKV_POLICY))
+
+PY_INC := $(shell $(QIMENG_PYTHON) -c "import sysconfig; print('-I' + sysconfig.get_path('include'))")
+PYBIND_INC := $(shell $(QIMENG_PYTHON) -c "import pybind11; print('-I' + pybind11.get_include())" 2>/dev/null || true)
+TORCH_INC := $(shell $(QIMENG_PYTHON) -c "import torch.utils.cpp_extension as e; print(' '.join('-I' + p for p in e.include_paths()))")
+TORCH_LIB := $(shell $(QIMENG_PYTHON) -c "import torch.utils.cpp_extension as e; print(' '.join('-L' + p for p in e.library_paths()))")
+TORCH_RPATH := $(shell $(QIMENG_PYTHON) -c "import torch.utils.cpp_extension as e; print(' '.join('-Xlinker=-rpath,' + p for p in e.library_paths()))")
+TORCH_ABI := $(shell $(QIMENG_PYTHON) -c "import torch; print(int(torch._C._GLIBCXX_USE_CXX11_ABI))")
+PY_LDFLAGS := $(shell $(QIMENG_PYTHON) -c "import sysconfig; print('-L' + (sysconfig.get_config_var('LIBDIR') or '') + ' ' + (sysconfig.get_config_var('LIBS') or ''))")
+
+# SM80 CUDA/PTX + pybind11 + torch headers.
+NVCCFLAGS := -O3 -std=c++20 $(GPU_FLAGS) -DNDEBUG \
+    --use_fast_math --expt-extended-lambda --expt-relaxed-constexpr \
+    -Xcompiler=-fPIC -Xcompiler=-Wno-psabi -Xcompiler=-fno-strict-aliasing \
+    -Xptxas=--verbose -Xptxas=--warn-on-spills -Xptxas=-O3 \
+    -diag-suppress=3189 -lineinfo -shared \
+    -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_ABI) -DMK_MODULE_NAME=$(MK_MODULE_NAME) \
+    -DQIMENG_SM80_GEMV_STREAMING=$(QIMENG_SM80_GEMV_STREAMING) $(POLICY_FLAGS) \
+    -I. -Iinclude -I$(MK_INCLUDE_DIR) $(PY_INC) $(PYBIND_INC) $(TORCH_INC) \
+    $(TORCH_LIB) $(TORCH_RPATH) $(PY_LDFLAGS) \
+    -ltorch_python -ltorch_cpu -ltorch_cuda -lc10 -lc10_cuda -lcuda
+
+DEPS := Makefile $(wildcard *.cu *.cuh include/*.cuh include/*/*.cuh) $(SPLITKV_POLICY) \
+    $(addprefix $(MK_INCLUDE_DIR)/megakernel/common/,embed_argmax.cuh barrier.cuh executor.cuh tensor_view.cuh torch_helpers.cuh) \
+    $(addprefix $(MK_INCLUDE_DIR)/megakernel/sm80/,attention.cuh gemv.cuh)
+
+.PHONY: all clean build-with-env build-watchdog
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
-	$(CXX) $(CXX_FLAGS) $(OBJS) $(LDFLAGS) -o $@
-
-$(MK_MODULE_NAME).mk.o: mk.cu *.cuh
-	$(NVCC) $(NVCC_FLAGS) $(INCLUDES) $(DEPFLAGS) -c $< -o $@
-
-$(MK_MODULE_NAME).pybind.o: pybind.cpp mk.h
-	$(CXX) $(CXX_FLAGS) $(INCLUDES) $(DEPFLAGS) -c $< -o $@
+$(TARGET): $(SRC) $(DEPS)
+	$(NVCC) $(NVCCFLAGS) $(NVCCFLAGS_EXTRA) $(SRC) -o $@
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(DEPS)
+	rm -f $(MK_MODULE_NAME)*.so
 
-# Include generated dependencies
--include $(DEPS)
+build-with-env:
+	bash -c 'eval "$$(conda shell.bash hook)" && conda activate $(CONDA_ENV) && $(MAKE) all'
+
+build-watchdog:
+	$(MAKE) -B NVCCFLAGS_EXTRA="$(NVCCFLAGS_EXTRA) -UNDEBUG" all

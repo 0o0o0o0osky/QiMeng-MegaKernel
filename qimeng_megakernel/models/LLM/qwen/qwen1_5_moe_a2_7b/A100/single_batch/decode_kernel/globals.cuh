@@ -1,426 +1,151 @@
 #pragma once
-#include <cute/tensor.hpp>
-#include <cutlass/numeric_types.h>
-#include <cstdint>
 
-#include "qwen_moe_config.cuh"
+#include "include/tensor_view.cuh"
+#include "kernel_config.cuh"
 
-namespace megakernel {
-    using namespace cute;
-    using bfloat16_t = cutlass::bfloat16_t;
+// ============================================================================
+// globals.cuh: SM80 Globals ABI and DecodeStep device-state snapshot for
+// Qwen1.5-MoE-A2.7B A100 single-batch persistent decode.
+//
+// Member order matches `mk.cu::launch_mk` and `decode_schedule/mk_kernel.py`.
+// ============================================================================
 
-    struct QwenGlobals {
-        int32_t*    instruction_ptr;
-        int32_t*    barrier_ptr;
+namespace qwen_moe {
 
-        bfloat16_t* hidden_state_ptr;
-        bfloat16_t* normed_hidden_states_ptr;  // [HIDDEN_DIM], written by opcode 8
-        bfloat16_t* q_post_rope_ptr;
-        bfloat16_t* attn_out_ptr;
-        bfloat16_t* silu_out_ptr;
-        float*      attn_lse_ptr;
-        float*      attn_out_inter_ptr;
+using qimeng_megakernel::ampere::bf16;
+using qimeng_megakernel::ampere::TensorView;
 
-        bfloat16_t* attn_norm_ptr;
-        bfloat16_t* qkv_weight_ptr;
-        bfloat16_t* qkv_bias_ptr;
-        bfloat16_t* o_weight_ptr;
-        bfloat16_t* mlp_norm_ptr;
-        bfloat16_t* up_weight_ptr;
-        bfloat16_t* gate_weight_ptr;
-        bfloat16_t* down_weight_ptr;
-        bfloat16_t* lm_head_norm_ptr;
-        bfloat16_t* lm_head_weight_ptr;
-        bfloat16_t* logits_ptr;
+constexpr int kLayers = 24;
+constexpr int kHidden = 2048;
+constexpr int kHeadDim = 128;
+constexpr int kQueryHeads = 16;
+constexpr int kKVHeads = 16;  // MHA: GQA group == 1
+constexpr int kQueriesPerKV = kQueryHeads / kKVHeads;
+constexpr int kQkvDim = (kQueryHeads + 2 * kKVHeads) * kHeadDim;  // 6144
+constexpr int kVocab = 151936;
+constexpr int kNumExperts = 60;
+constexpr int kExpertsPerTok = 4;
+constexpr int kMoeIntermediate = 1408;
+constexpr int kSharedIntermediate = 5632;
+constexpr int kSplitKShared = 1408;
+constexpr int kSharedSplitK = kSharedIntermediate / kSplitKShared;  // 4
+constexpr int kExpertFlatRows = kLayers * kNumExperts;              // 1440
+constexpr int kTile = 16;
+constexpr int kHiddenBlocks = kHidden / kTile;                      // 128
+constexpr int kQkvBlocks = kQkvDim / kTile;                         // 384
+constexpr int kBlocksPerHead = kHeadDim / kTile;                    // 8
+constexpr int kSharedUpGateBlocks = kSharedIntermediate / kTile;    // 352
+constexpr int kMoeIntermediateBlocks = kMoeIntermediate / kTile;    // 88
+constexpr int kRoutedUpGateBlocks = kExpertsPerTok * kMoeIntermediateBlocks;  // 352
+constexpr int kVocabBlocks = (kVocab + kTile - 1) / kTile;          // 9496
+constexpr int kBarrierRows = 15;
+constexpr int kBarrierSlots = 128;
+constexpr int kNumPartials = 6;
 
-        bfloat16_t* router_weight_ptr;
-        float*      router_logits_buf_ptr;  // [num_experts] float32, written by Router_GEMV
-        int64_t*    expert_indices_ptr;
-        float*      expert_weights_ptr;
+static_assert(kQueryHeads == kKVHeads, "Qwen1.5-MoE is MHA (GQA ratio == 1)");
+static_assert(kSharedIntermediate == 4 * kSplitKShared,
+              "Shared expert down-proj uses 4 split-K segments of 1408");
+static_assert(QWEN_MOE_MAX_PARTIALS == kNumPartials,
+              "SplitKV policy max partials must match kernel kNumPartials");
 
-        bfloat16_t* shared_expert_gate_proj_ptr;
-        bfloat16_t* shared_expert_up_proj_ptr;
-        bfloat16_t* shared_expert_down_proj_ptr;
-        bfloat16_t* shared_expert_silu_out_ptr;
-        bfloat16_t* shared_out_ptr;
-        bfloat16_t* shared_expert_gate_weight_ptr;  // [L, H, 1]: scalar gate for shared expert
+template <typename T, int B, int D, int R, int C>
+using Tensor = TensorView<T, B, D, R, C>;
 
-        // Routed expert weights: [L, NUM_EXPERTS, 2*MOE_INTERM_DIM, HIDDEN_DIM] (gate+up fused)
-        // and [L, NUM_EXPERTS, HIDDEN_DIM, MOE_INTERM_DIM] (down proj)
-        bfloat16_t* expert_gate_up_proj_ptr;   // [L, NUM_EXPERTS, 2*MOE_INTERM, H]
-        bfloat16_t* expert_down_proj_ptr;      // [L, NUM_EXPERTS, H, MOE_INTERM]
-        // Per-expert SiLU intermediate: [NUM_EXPERTS_PER_TOK, MOE_INTERM_DIM]
-        bfloat16_t* routed_silu_buffer_ptr;
-        // Routed expert accumulation output: [HIDDEN_DIM]
-        float*      routed_out_f32_ptr;
-        bfloat16_t* routed_out_ptr;
+struct Globals {
+    const bf16 *embed_tokens;
+    int64_t *output_tokens;
+    float *argmax_vals;
+    int *argmax_idxs;
+    unsigned *step_sync;  // Embedding publications, CTA arrivals, completed steps.
+    int prompt_len, num_steps;
+    // #1 instruction table: [108, slots, 32] int32
+    Tensor<int, 1, kSMs, -1, kInstructionWidth> instructions;
 
-        float*      rope_cos_ptr;
-        float*      rope_sin_ptr;
+    // #2..#17 activation buffers
+    Tensor<bf16, 1, 1, 1, kHidden> hidden_states;
+    Tensor<bf16, 1, 1, 1, kHidden> normed_hidden_states;
+    Tensor<bf16, 1, 1, 1, kHidden> q_post_rope;
+    Tensor<bf16, -1, -1, kKVHeads, kHeadDim> k_cache;
+    Tensor<bf16, -1, -1, kKVHeads, kHeadDim> v_cache;
+    Tensor<bf16, 1, 1, 1, kHidden> attn_out;
+    Tensor<float, 1, 1, kQueryHeads, -1> attn_lse_intermediates;
+    Tensor<float, 1, kQueryHeads, -1, kHeadDim> attn_out_intermediates;
+    Tensor<bf16, 1, 1, 1, kSharedIntermediate> shared_expert_silu_out;
+    Tensor<float, 1, 1, kSharedSplitK, kHidden> shared_out_partials;
+    Tensor<bf16, 1, 1, kExpertsPerTok, kMoeIntermediate> routed_silu_buffer;
+    Tensor<float, 1, 1, kExpertsPerTok, kHidden> routed_out_partials;
+    Tensor<float, 1, 1, 1, kNumExperts> router_logits_buf;
+    Tensor<int64_t, 1, 1, 1, kExpertsPerTok> expert_indices;
+    Tensor<float, 1, 1, 1, kExpertsPerTok> expert_weights;
+    Tensor<bf16, 1, 1, 1, kVocab> logits;
 
-        bfloat16_t* k_cache_ptr;
-        bfloat16_t* v_cache_ptr;
+    // #18..#33 weights
+    Tensor<bf16, 1, 1, -1, kHidden> attn_norm_weights;
+    Tensor<bf16, 1, -1, kQkvDim, kHidden> qkv_weights;
+    Tensor<bf16, 1, 1, -1, kQkvDim> qkv_bias;
+    Tensor<float, 1, 1, -1, kHeadDim> rope_cos;
+    Tensor<float, 1, 1, -1, kHeadDim> rope_sin;
+    Tensor<bf16, 1, -1, kHidden, kHidden> o_proj_weights;
+    Tensor<bf16, 1, 1, -1, kHidden> mlp_norm_weights;
+    Tensor<bf16, 1, -1, kSharedIntermediate, kHidden> shared_expert_gate_proj_weights;
+    Tensor<bf16, 1, -1, kSharedIntermediate, kHidden> shared_expert_up_proj_weights;
+    Tensor<bf16, 1, -1, kHidden, kSharedIntermediate> shared_expert_down_proj_weights;
+    Tensor<bf16, 1, 1, -1, kHidden> shared_expert_gate_weights;
+    Tensor<bf16, 1, -1, kNumExperts, kHidden> router_weights;
+    Tensor<bf16, 1, -1, 2 * kMoeIntermediate, kHidden> expert_gate_up_proj_weights_flat;
+    Tensor<bf16, 1, -1, kHidden, kMoeIntermediate> expert_down_proj_weights_flat;
+    Tensor<bf16, 1, 1, 1, kHidden> lm_head_norm_weights;
+    Tensor<bf16, 1, 1, kVocab, kHidden> lm_head_weights;
 
-        int32_t num_insts;
-        int32_t max_seq_len;
-        int32_t num_layer_barriers;
-        int32_t max_splits;
-        uint32_t pos_id;
+    // #34..#38 sync + scalars
+    Tensor<unsigned, -1, -1, -1, -1> Bar;
+    Tensor<int, 1, 1, 1, 3> decode_state;
+    int host_position;
+    float attn_scale;
+    float rms_norm_eps;
 
-        float attn_scale;
-        float rms_norm_eps;
+    __host__ dim3 grid() const { return dim3(kSMs); }
+    __host__ dim3 block() const { return dim3(kThreads); }
+    __host__ int dynamic_shared_memory() const { return kDynamicSharedBytes; }
+};
 
-        __device__ __forceinline__ auto get_hidden_state() const {
-            return make_tensor(
-                make_gmem_ptr(hidden_state_ptr),
-                make_shape(Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
+// Per-CTA immutable snapshot of device decode state at kernel entry.
+struct DecodeStep : Globals {
+    int pos_id;
+    int parity;
+    int auto_advance;
+    unsigned *active_barriers;
+
+    __device__ __forceinline__ explicit DecodeStep(const Globals &args) : Globals(args) {
+        const volatile int *state = decode_state.raw_ptr;
+        pos_id = host_position;
+        parity = 0;
+        auto_advance = 0;
+        if (host_position == -1) {
+            pos_id = state[0];
+            parity = state[1];
+            auto_advance = state[2];
         }
-
-        __device__ __forceinline__ auto get_normed_hidden_state() const {
-            return make_tensor(
-                make_gmem_ptr(normed_hidden_states_ptr),
-                make_shape(Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
+        if (pos_id < 0 || pos_id >= k_cache.depth() ||
+            pos_id >= rope_cos.rows() || pos_id >= rope_sin.rows() ||
+            attn_lse_intermediates.cols() < kNumPartials ||
+            attn_out_intermediates.rows() != attn_lse_intermediates.cols() ||
+            (Bar.batch() != 1 && Bar.batch() != 2) ||
+            Bar.depth() < kLayers || Bar.rows() < kBarrierRows ||
+            Bar.cols() < kBarrierSlots ||
+            unsigned(parity) >= unsigned(Bar.batch()) ||
+            unsigned(auto_advance) > 1 ||
+            (auto_advance && Bar.batch() != 2)) {
+            asm volatile("trap;");
         }
+        active_barriers = Bar.raw_ptr + size_t(parity) * Bar.stride<0>();
+    }
 
-        __device__ __forceinline__ auto get_q_post_rope() const {
-            return make_tensor(
-                make_gmem_ptr(q_post_rope_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_Q_HEADS * QwenMoeConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
+    __device__ __forceinline__ unsigned *counter(int layer, int row, int slot = 0) const {
+        return active_barriers +
+               (size_t(layer) * size_t(Bar.rows()) + size_t(row)) * size_t(Bar.cols()) +
+               size_t(slot);
+    }
+};
 
-        __device__ __forceinline__ auto get_attn_norm_weight() const {
-            return make_tensor(
-                make_gmem_ptr(attn_norm_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_mlp_norm_weight() const {
-            return make_tensor(
-                make_gmem_ptr(mlp_norm_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_silu_out() const {
-            return make_tensor(
-                make_gmem_ptr(silu_out_ptr),
-                make_shape(Int<QwenMoeConfig::INTERM_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_qkv_weight() const {
-            return make_tensor(
-                make_gmem_ptr(qkv_weight_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::QKV_OUT_DIM>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_qkv_bias() const {
-            return make_tensor(
-                make_gmem_ptr(qkv_bias_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::QKV_OUT_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_o_weight() const {
-            return make_tensor(
-                make_gmem_ptr(o_weight_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_up_weight() const {
-            return make_tensor(
-                make_gmem_ptr(up_weight_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::INTERM_DIM>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_gate_weight() const {
-            return make_tensor(
-                make_gmem_ptr(gate_weight_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::INTERM_DIM>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_down_weight() const {
-            return make_tensor(
-                make_gmem_ptr(down_weight_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}, Int<QwenMoeConfig::INTERM_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_lm_head_weight() const {
-            return make_tensor(
-                make_gmem_ptr(lm_head_weight_ptr),
-                make_shape(Int<QwenMoeConfig::VOCAB_SIZE>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_final_rms_weight() const {
-            return make_tensor(
-                make_gmem_ptr(lm_head_norm_ptr),
-                make_shape(Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_logits() const {
-            return make_tensor(
-                make_gmem_ptr(logits_ptr),
-                make_shape(Int<QwenMoeConfig::VOCAB_SIZE>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_attn_norm() const {
-            return make_tensor(
-                make_gmem_ptr(attn_norm_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_mlp_norm() const {
-            return make_tensor(
-                make_gmem_ptr(mlp_norm_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_rope_cos() const {
-            return make_tensor(
-                make_gmem_ptr(rope_cos_ptr),
-                make_shape(max_seq_len, Int<QwenMoeConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_rope_sin() const {
-            return make_tensor(
-                make_gmem_ptr(rope_sin_ptr),
-                make_shape(max_seq_len, Int<QwenMoeConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_k_cache() const {
-            return make_tensor(
-                make_gmem_ptr(k_cache_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<1>{}, max_seq_len,
-                           Int<QwenMoeConfig::NUM_KV_HEADS>{}, Int<QwenMoeConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_v_cache() const {
-            return make_tensor(
-                make_gmem_ptr(v_cache_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<1>{}, max_seq_len,
-                           Int<QwenMoeConfig::NUM_KV_HEADS>{}, Int<QwenMoeConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_barrier() const {
-            return make_tensor(
-                make_gmem_ptr(barrier_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, num_layer_barriers, Int<QwenMoeConfig::BARRIER_SLOTS>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_attn_lse_intermediates() const {
-            return make_tensor(
-                make_gmem_ptr(attn_lse_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_Q_HEADS>{}, max_splits),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_attn_out() const {
-            return make_tensor(
-                make_gmem_ptr(attn_out_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_Q_HEADS * QwenMoeConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_attn_out_intermediates() const {
-            return make_tensor(
-                make_gmem_ptr(attn_out_inter_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_Q_HEADS>{}, max_splits, Int<QwenMoeConfig::HEAD_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_router_weight() const {
-            return make_tensor(
-                make_gmem_ptr(router_weight_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::NUM_EXPERTS>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_expert_indices() const {
-            return make_tensor(
-                make_gmem_ptr(expert_indices_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_EXPERTS_PER_TOK>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_expert_weights() const {
-            return make_tensor(
-                make_gmem_ptr(expert_weights_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_EXPERTS_PER_TOK>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_shared_expert_gate_proj_weight() const {
-            return make_tensor(
-                make_gmem_ptr(shared_expert_gate_proj_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::INTERM_DIM>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_shared_expert_up_proj_weight() const {
-            return make_tensor(
-                make_gmem_ptr(shared_expert_up_proj_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::INTERM_DIM>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_shared_expert_down_proj_weight() const {
-            return make_tensor(
-                make_gmem_ptr(shared_expert_down_proj_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}, Int<QwenMoeConfig::INTERM_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_shared_expert_silu_out() const {
-            return make_tensor(
-                make_gmem_ptr(shared_expert_silu_out_ptr),
-                make_shape(Int<QwenMoeConfig::INTERM_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        __device__ __forceinline__ auto get_shared_out() const {
-            return make_tensor(
-                make_gmem_ptr(shared_out_ptr),
-                make_shape(Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // shared expert scalar gate weight: [L, H] (original shape is [L, H, 1], squeezed)
-        __device__ __forceinline__ auto get_shared_expert_gate_weight() const {
-            return make_tensor(
-                make_gmem_ptr(shared_expert_gate_weight_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_LAYERS>{}, Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // --- Routed expert accessors ---
-
-        // gate+up weights fused: [L, NUM_EXPERTS, 2*MOE_INTERM, H]
-        // Total size > int32_t range; use raw pointer arithmetic in kernels.
-        __device__ __forceinline__ const bfloat16_t* get_expert_gate_up_proj(int layer, int eid) const {
-            constexpr long stride_l = static_cast<long>(QwenMoeConfig::NUM_EXPERTS)
-                                    * (2 * QwenMoeConfig::MOE_INTERM_DIM)
-                                    * QwenMoeConfig::HIDDEN_DIM;
-            constexpr long stride_e = static_cast<long>(2 * QwenMoeConfig::MOE_INTERM_DIM)
-                                    * QwenMoeConfig::HIDDEN_DIM;
-            return expert_gate_up_proj_ptr + layer * stride_l + eid * stride_e;
-        }
-
-        __device__ __forceinline__ auto get_expert_gate_up_proj_weight() const {
-            constexpr long total = static_cast<long>(QwenMoeConfig::NUM_LAYERS)
-                                 * QwenMoeConfig::NUM_EXPERTS
-                                 * 2 * QwenMoeConfig::MOE_INTERM_DIM
-                                 * QwenMoeConfig::HIDDEN_DIM;
-            return make_tensor(make_gmem_ptr(expert_gate_up_proj_ptr), make_shape(total), LayoutRight{});
-        }
-
-        // down proj weights: [L, NUM_EXPERTS, H, MOE_INTERM]
-        // Returns flat ptr (total size > int32_t range, index with raw arithmetic in kernel)
-        __device__ __forceinline__ const bfloat16_t* get_expert_down_proj_weight_ptr() const {
-            return expert_down_proj_ptr;
-        }
-
-        // Convenience: pointer to weights for a given (layer, expert)
-        __device__ __forceinline__ const bfloat16_t* get_expert_down_proj(int layer, int eid) const {
-            constexpr long stride_l = static_cast<long>(QwenMoeConfig::NUM_EXPERTS)
-                                    * QwenMoeConfig::HIDDEN_DIM
-                                    * QwenMoeConfig::MOE_INTERM_DIM;
-            constexpr long stride_e = static_cast<long>(QwenMoeConfig::HIDDEN_DIM)
-                                    * QwenMoeConfig::MOE_INTERM_DIM;
-            return expert_down_proj_ptr + layer * stride_l + eid * stride_e;
-        }
-
-        // 2D accessor for a specific (layer, expert): [H, MOE_INTERM]
-        __device__ __forceinline__ auto get_expert_down_proj_weight() const {
-            constexpr long total = static_cast<long>(QwenMoeConfig::NUM_LAYERS)
-                                 * QwenMoeConfig::NUM_EXPERTS
-                                 * QwenMoeConfig::HIDDEN_DIM
-                                 * QwenMoeConfig::MOE_INTERM_DIM;
-            return make_tensor(
-                make_gmem_ptr(expert_down_proj_ptr),
-                make_shape(total),
-                LayoutRight{}
-            );
-        }
-
-        // per-expert SiLU buffer: [NUM_EXPERTS_PER_TOK, MOE_INTERM_DIM]
-        __device__ __forceinline__ auto get_routed_silu_buffer() const {
-            return make_tensor(
-                make_gmem_ptr(routed_silu_buffer_ptr),
-                make_shape(Int<QwenMoeConfig::NUM_EXPERTS_PER_TOK>{},
-                           Int<QwenMoeConfig::MOE_INTERM_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // routed_out accumulation (f32): [HIDDEN_DIM]
-        __device__ __forceinline__ auto get_routed_out_f32() const {
-            return make_tensor(
-                make_gmem_ptr(routed_out_f32_ptr),
-                make_shape(Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-
-        // routed_out (bf16): [HIDDEN_DIM]
-        __device__ __forceinline__ auto get_routed_out() const {
-            return make_tensor(
-                make_gmem_ptr(routed_out_ptr),
-                make_shape(Int<QwenMoeConfig::HIDDEN_DIM>{}),
-                LayoutRight{}
-            );
-        }
-    };
-}
+}  // namespace qwen_moe

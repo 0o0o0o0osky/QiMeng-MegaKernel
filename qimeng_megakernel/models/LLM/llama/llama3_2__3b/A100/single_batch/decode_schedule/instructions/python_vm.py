@@ -6,7 +6,8 @@ from einops import einsum
 from torch import Tensor
 from qimeng_megakernel.models.instruction import Instruction
 from ..globs import Globals
-from ..model_config import LlamaConfig
+from ..model_config import LlamaConfig, select_num_partials
+from .scheduler import NoOp
 from .instruction_defs import (
     RMS_QKVProj_GEMV_RoPE,
     DecodeAttentionSplitKV,
@@ -16,9 +17,10 @@ from .instruction_defs import (
     DownProj_GEMV_Residual,
     RMS_LMHead_GEMV,
     BARRIER_ROW,
-    DOWNPROJ_BARRIER_COUNT,
     TILE_N_GRANULARITY,
+    NUM_DOWNPROJ_SPLIT_K,
     UPGATE_BLOCKS_PER_SIGNAL_BUCKET,
+    DOWNPROJ_BARRIER_COUNT,
 )
 
 
@@ -135,40 +137,32 @@ def oproj_gemv_residual(globals: Globals, instruction: OProj_GEMV_Residual):
 
 
 def down_proj_residual(globals: Globals, instruction: DownProj_GEMV_Residual):
-    # This split consumes only its matching UpGate bucket.
-    op_barriers = globals.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    expected_upgate_blocks = (
-        instruction.split_K_granularity // instruction.tile_N_granularity
-    )
-    assert expected_upgate_blocks == UPGATE_BLOCKS_PER_SIGNAL_BUCKET
-    assert op_barriers[instruction.split_K_idx] == expected_upgate_blocks
+    layer = instruction.layer_idx
+    split_idx = instruction.split_K_idx
+    upgate = globals.barriers[layer, _prev_barrier_row(instruction)]
+    assert upgate[split_idx] == UPGATE_BLOCKS_PER_SIGNAL_BUCKET[split_idx]
 
-    mat = globals.down_proj_weights[instruction.layer_idx]
-    vec = globals.silu_out
-    residual = globals.hidden_states
-    # split_K: each instruction uses one slice of input (same as CUDA kernel)
-    in_start = instruction.split_K_idx * instruction.split_K_granularity
-    in_end = min(
-        (instruction.split_K_idx + 1) * instruction.split_K_granularity,
-        LlamaConfig.intermediate_size,
+    start, end = _range_from_span(
+        instruction.tile_N_start_idx, instruction.tile_N_end_idx, instruction.tile_N_granularity
     )
-    next_op_barriers = globals.barriers[
-        instruction.layer_idx, BARRIER_ROW(instruction.opcode())
-    ]
+    k_start = split_idx * instruction.split_K_granularity
+    k_end = k_start + instruction.split_K_granularity
+    weights = globals.down_proj_weights[layer, start:end, k_start:k_end].float()
+    activations = globals.silu_out[k_start:k_end].float()
+    partials = globals.get_down_partials()[:, start:end]
+    partials[split_idx].copy_(torch.mv(weights, activations))
 
-    # tile_N = output row blocks (HiddenDim), same semantics as kernel
-    for block_idx in range(instruction.tile_N_start_idx, instruction.tile_N_end_idx):
-        start, end = _range_from_idx(block_idx, instruction.tile_N_granularity)
-        gemv_out = _gemv_range(
-            mat=mat,
-            vec=vec,
-            out_start=start,
-            out_end=end,
-            in_start=in_start,
-            in_end=in_end,
-        )
-        residual[start:end] += gemv_out.to(residual.dtype)
-        next_op_barriers[0] += 1
+    barriers = globals.barriers[layer, BARRIER_ROW(instruction.opcode())]
+    group_slot = 1 + instruction.reduction_group_idx
+    arrived = int(barriers[group_slot]) + 1
+    if arrived == NUM_DOWNPROJ_SPLIT_K:
+        projection = partials[0] + partials[1] + partials[2] + partials[3]
+        residual = globals.hidden_states[start:end]
+        residual.copy_(residual.float() + projection)
+        barriers[group_slot] = 0
+        barriers[0] += instruction.tile_N_end_idx - instruction.tile_N_start_idx
+    else:
+        barriers[group_slot] = arrived
 
 
 def rms_upgate_proj_gemv_silu(
@@ -211,7 +205,8 @@ def rms_upgate_proj_gemv_silu(
 
         globals.silu_out[start:end] = post_silu
 
-        barriers[block_idx // UPGATE_BLOCKS_PER_SIGNAL_BUCKET] += 1
+        bucket = block_idx // UPGATE_BLOCKS_PER_SIGNAL_BUCKET[0]
+        barriers[bucket] += 1
 
 
 def rms_qkvproj_gemv_rope(
@@ -219,11 +214,15 @@ def rms_qkvproj_gemv_rope(
 ):
     layer_idx = instruction.layer_idx
 
-    # Barrier check: previous layer's DownProj_GEMV_Residual should have written all
-    # intermediate blocks (intermediate_size / TILE_N_GRANULARITY).
+    # Verify that the previous layer's down projection has completed.
     if layer_idx > 0:
         op_barriers = globals.barriers[layer_idx - 1, _prev_barrier_row(instruction)]
-        assert op_barriers[0] == DOWNPROJ_BARRIER_COUNT
+        expected_prev_downproj_blocks = DOWNPROJ_BARRIER_COUNT
+        actual = op_barriers[0].item() if op_barriers.dim() > 0 else op_barriers.item()
+        assert actual == expected_prev_downproj_blocks, (
+            f"layer_idx={layer_idx} prev barrier row {_prev_barrier_row(instruction)}: "
+            f"expected {expected_prev_downproj_blocks}, got {actual}"
+        )
 
     post_ln = _rms_norm(
         inp=globals.hidden_states,
@@ -264,13 +263,11 @@ def rms_qkvproj_gemv_rope(
 
     # One instruction may span Q, K, and V output blocks. The fused PyTorch
     # reference applies one GEMV per block, then RoPE for Q/K, before the write.
+    # Process 16 (tile_N_granularity) elements at a time so full_head slice never exceeds head boundary.
     chunk_start = start
     while chunk_start < end:
-        # Clip chunk_end so this chunk stays within one segment (Q / K / V)
-        # A scheduled row span may cross a head boundary when QKV rows are
-        # distributed across SMs.  Keep each RoPE slice inside one head.
-        next_head_boundary = ((chunk_start // head_dim) + 1) * head_dim
-        chunk_end_cand = min(next_head_boundary, end)
+        # Clip chunk_end: at most tile_N_granularity per step, and stay within one segment (Q/K/V) and within one head
+        chunk_end_cand = min(chunk_start + instruction.tile_N_granularity, end)
         if chunk_start < k_start:
             seg_mode = "q"
             chunk_end = min(chunk_end_cand, k_start)
@@ -280,6 +277,10 @@ def rms_qkvproj_gemv_rope(
         else:
             seg_mode = "v"
             chunk_end = chunk_end_cand
+        # Stay within current head for RoPE (full_head has head_dim columns)
+        if seg_mode in ["q", "k"]:
+            head_end = (chunk_start // head_dim + 1) * head_dim
+            chunk_end = min(chunk_end, head_end)
         chunk_len = chunk_end - chunk_start
 
         # GEMV for this block only
@@ -348,8 +349,9 @@ def rms_lmhead_gemv(globals: Globals, instruction: RMS_LMHead_GEMV):
     op_barriers = globals.barriers[
         LlamaConfig.num_hidden_layers - 1, _prev_barrier_row(instruction)
     ]
-    # Expected: all intermediate blocks from DownProj_GEMV_Residual have been produced.
-    assert op_barriers[0] == DOWNPROJ_BARRIER_COUNT
+    # The language-model head depends on the final layer's down projection.
+    expected_downproj_blocks = DOWNPROJ_BARRIER_COUNT
+    assert op_barriers[0].item() == expected_downproj_blocks
 
     post_ln = _rms_norm(
         inp=globals.hidden_states,
@@ -372,113 +374,125 @@ def rms_lmhead_gemv(globals: Globals, instruction: RMS_LMHead_GEMV):
 
 
 def decode_attention_split_kv(globals: Globals, instruction: DecodeAttentionSplitKV):
-    gqa_ratio = LlamaConfig.num_attention_heads // LlamaConfig.num_key_value_heads
+    seq_len = int(globals.position_id or 0) + 1
+    parts = min(instruction.num_partials, select_num_partials(seq_len))
+    if not 0 <= instruction.partial_idx < instruction.num_partials:
+        raise ValueError("invalid SplitKV partial index")
+    if instruction.partial_idx >= parts:
+        return
 
-    # Barrier check
-    op_barriers = globals.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    blocks_per_head = LlamaConfig.head_dim // TILE_N_GRANULARITY
-    for i in range(gqa_ratio):
-        assert op_barriers[instruction.kv_head_idx * gqa_ratio + i] == blocks_per_head
-    assert op_barriers[LlamaConfig.num_attention_heads + instruction.kv_head_idx] == blocks_per_head
-    assert (
-        op_barriers[
-            LlamaConfig.num_attention_heads
-            + LlamaConfig.num_key_value_heads
-            + instruction.kv_head_idx
-        ]
-        == blocks_per_head
-    )
-
-    kv_block_size = LlamaConfig.attn_kv_block_size
-    seq_len = (globals.position_id or 0) + 1
+    num_heads = LlamaConfig.num_attention_heads
+    num_kv_heads = LlamaConfig.num_key_value_heads
+    gqa_ratio = num_heads // num_kv_heads
     layer_idx = instruction.layer_idx
     kv_head_idx = instruction.kv_head_idx
-
-    total_blocks = math.ceil(seq_len / kv_block_size)
-    blocks_per_partial = math.ceil(total_blocks / instruction.num_partials)
-
-    start_block = instruction.partial_idx * blocks_per_partial
-    end_block = min(start_block + blocks_per_partial, total_blocks)
-
-    start_token = start_block * kv_block_size
-    end_token = min(end_block * kv_block_size, seq_len)
-
-    k = globals.k_cache[layer_idx, 0, start_token:end_token, kv_head_idx]
-    v = globals.v_cache[layer_idx, 0, start_token:end_token, kv_head_idx]
-
     head_start = kv_head_idx * gqa_ratio
     head_end = head_start + gqa_ratio
 
-    q = globals.q_post_rope.view(LlamaConfig.num_attention_heads, -1)[
-        head_start:head_end
-    ]
+    # Barrier check
+    op_barriers = globals.barriers[layer_idx, _prev_barrier_row(instruction)]
+    blocks_per_head = LlamaConfig.head_dim // TILE_N_GRANULARITY
+    assert torch.all(op_barriers[head_start:head_end] == blocks_per_head)
+    assert op_barriers[num_heads + kv_head_idx] == blocks_per_head
+    assert op_barriers[num_heads + num_kv_heads + kv_head_idx] == blocks_per_head
+
+    kv_block_size = LlamaConfig.attn_kv_block_size
+    total_blocks = math.ceil(seq_len / kv_block_size)
+    blocks_per_partial = math.ceil(total_blocks / parts)
+    start_block = instruction.partial_idx * blocks_per_partial
+    start_token = start_block * kv_block_size
+    end_token = min((start_block + blocks_per_partial) * kv_block_size, seq_len)
+
+    if start_token >= end_token:
+        globals.attn_lse_intermediates[head_start:head_end, instruction.partial_idx] = float("-inf")
+        globals.attn_out_intermediates[head_start:head_end, instruction.partial_idx] = 0.0
+        globals.barriers[layer_idx, BARRIER_ROW(instruction.opcode()), head_start:head_end] += 1
+        return
+
+    cache_idx = (layer_idx, slice(start_token, end_token), kv_head_idx)
+    if globals.k_cache.ndim == 5:
+        cache_idx = (layer_idx, 0, slice(start_token, end_token), kv_head_idx)
+    k = globals.k_cache[cache_idx]
+    v = globals.v_cache[cache_idx]
+    q = globals.q_post_rope.view(num_heads, -1)[head_start:head_end]
 
     qk = einsum(q.float(), k.float(), "h i, k i -> h k")
     scaled_qk = qk * (1 / math.sqrt(LlamaConfig.head_dim))
 
     # casting the output of the softmax to 16-bit causes small numerical differences
     softmax = torch.softmax(scaled_qk, dim=-1)
-
-    lse = torch.log2(torch.sum(torch.exp(scaled_qk), dim=-1))
-
     out = einsum(softmax.float(), v.float(), "h k, k o -> h o")
 
-    globals.attn_lse_intermediates[head_start:head_end, instruction.partial_idx] = (
-        lse
-    )
-    globals.attn_out_intermediates[head_start:head_end, instruction.partial_idx] = (
-        out
-    )
+    if parts == 1:
+        globals.attn_out.view(num_heads, -1)[head_start:head_end] = out.to(globals.attn_out.dtype)
+        next_op_barriers = globals.barriers[
+            layer_idx,
+            BARRIER_ROW(DecodeAttentionReduction.opcode()),
+        ]
+        next_op_barriers[0] += gqa_ratio
+        return
+
+    lse = torch.logsumexp(scaled_qk, dim=-1) * math.log2(math.e)
+    globals.attn_lse_intermediates[head_start:head_end, instruction.partial_idx] = lse
+    globals.attn_out_intermediates[head_start:head_end, instruction.partial_idx] = out
 
     # Barrier update
-    barriers = globals.barriers[
-        instruction.layer_idx, BARRIER_ROW(instruction.opcode())
-    ]
+    barriers = globals.barriers[layer_idx, BARRIER_ROW(instruction.opcode())]
     barriers[head_start:head_end] += 1
 
 
 def decode_attention_reduction(globals: Globals, instruction: DecodeAttentionReduction):
-    head_start_idx = instruction.head_start_idx
+    parts = min(
+        instruction.num_partials,
+        select_num_partials(int(globals.position_id or 0) + 1),
+    )
+    if parts == 1:
+        return
 
-    # Barrier check
+    head_start_idx = instruction.head_start_idx
+    size = LlamaConfig.attn_reduction_size
     op_barriers = globals.barriers[instruction.layer_idx, _prev_barrier_row(instruction)]
-    assert op_barriers[head_start_idx] == instruction.num_partials
+    assert torch.all(op_barriers[head_start_idx : head_start_idx + size] == parts)
+
+    indices = instruction.reduction_list
+    if len(indices) == instruction.num_partials:
+        indices = indices[:parts]
+    if not indices or len(indices) > parts or any(i < 0 or i >= parts for i in indices):
+        raise ValueError("invalid active SplitKV reduction list")
 
     indices_to_reduce = torch.tensor(
-        instruction.reduction_list,
+        indices,
         dtype=torch.long,
         device=globals.hidden_states.device,
     )
 
     lses = globals.attn_lse_intermediates[
-        head_start_idx : head_start_idx + LlamaConfig.attn_reduction_size,
+        head_start_idx : head_start_idx + size,
         indices_to_reduce,
     ]
     outs = globals.attn_out_intermediates[
-        head_start_idx : head_start_idx + LlamaConfig.attn_reduction_size,
+        head_start_idx : head_start_idx + size,
         indices_to_reduce,
     ]
 
     max_lse = torch.max(lses, dim=-1, keepdim=True).values
-
     adjusted_factors = (lses - max_lse).exp2()
-    new_denominator = adjusted_factors.sum(dim=-1, keepdim=True)
-
+    new_denominator = adjusted_factors.sum(dim=-1, keepdim=True).clamp(min=1e-12)
     reduced = (outs * adjusted_factors.unsqueeze(-1)).sum(dim=1) / new_denominator
 
     if instruction.is_terminal:
         globals.attn_out.view(LlamaConfig.num_attention_heads, -1)[
-            head_start_idx : head_start_idx + LlamaConfig.attn_reduction_size
-        ] = reduced
+            head_start_idx : head_start_idx + size
+        ] = reduced.to(globals.attn_out.dtype)
     else:
         new_lse = new_denominator.log()
         output_slot = instruction.output_partial_idx
         globals.attn_lse_intermediates[
-            head_start_idx : head_start_idx + LlamaConfig.attn_reduction_size,
+            head_start_idx : head_start_idx + size,
             output_slot,
-        ] = new_lse
+        ] = new_lse.squeeze(-1)
         globals.attn_out_intermediates[
-            head_start_idx : head_start_idx + LlamaConfig.attn_reduction_size,
+            head_start_idx : head_start_idx + size,
             output_slot,
         ] = reduced
 
@@ -486,10 +500,15 @@ def decode_attention_reduction(globals: Globals, instruction: DecodeAttentionRed
     next_op_barriers = globals.barriers[
         instruction.layer_idx, BARRIER_ROW(instruction.opcode())
     ]
-    next_op_barriers[0] += LlamaConfig.attn_reduction_size  # the dumb way
+    next_op_barriers[0] += size
+
+
+def noop(globals: Globals, instruction: NoOp) -> None:
+    pass
 
 
 INSTRUCTION_TO_HANDLER = {
+    NoOp: noop,
     RMS_QKVProj_GEMV_RoPE: rms_qkvproj_gemv_rope,
     DecodeAttentionSplitKV: decode_attention_split_kv,
     DecodeAttentionReduction: decode_attention_reduction,

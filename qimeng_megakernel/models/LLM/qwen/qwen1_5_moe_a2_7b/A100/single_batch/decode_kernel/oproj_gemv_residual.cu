@@ -1,177 +1,89 @@
-// Qwen1.5-MoE A100: oproj_gemv_residual (opcode 4 only).
-#include "globals.cuh"
-#include "qwen_moe_config.cuh"
-#include "kernel_config.cuh"
-#include "instruction_list.cuh"
-#include "utils.cuh"
+#pragma once
 
-#include <cute/tensor.hpp>
-#include <cute/arch/copy_sm80.hpp>
+#include "include/barrier.cuh"
+#include "include/gemv/sm80_gemv.cuh"
 
-namespace megakernel {
+// ============================================================================
+// Opcode 4 — OProj_GEMV_Residual
+//   ins = [4, layer, tile_M(0), start_blk, end_blk, reduction_blk(0),
+//          tile_M_gran(1), tile_N_gran(16)]
+// ============================================================================
 
-using namespace cute;
+namespace qwen_moe {
 
-constexpr int OPROJ_TILE_M = 16;
-constexpr int OPROJ_TILE_K = QwenMoeConfig::HIDDEN_DIM;
+template <class Config, class Step>
+struct OProjResidualOp {
+    static constexpr int opcode = OProj;
+    static constexpr bool publishes_barrier = false;
 
-struct OProjResidualSmem {
-    struct Weights {
-        alignas(128) bfloat16_t stage_0[OPROJ_TILE_M * OPROJ_TILE_K];
-        alignas(128) bfloat16_t stage_1[OPROJ_TILE_M * OPROJ_TILE_K];
+    static constexpr int kStageBytes = kTile * kHidden * int(sizeof(bf16));  // 64 KiB
+
+    struct alignas(128) scratchpad {
+        alignas(128) unsigned char stages[2 * kStageBytes];
+        alignas(128) bf16 x_smem[kHidden];
     };
-    struct Inputs {
-        alignas(128) bfloat16_t activation[QwenMoeConfig::HIDDEN_DIM];
-    };
-    struct Misc {
-        alignas(128) float gemv_output[OPROJ_TILE_M];
-        alignas(128) float reduction_workspace[KernelConfig::NUM_WARPS];
-    };
-    Weights weights;
-    Inputs  inputs;
-    Misc    misc;
+
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+        using Loader = gemv::CpAsyncTiles<kStageBytes, 2, Config::NUM_THREADS>;
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
+
+        // Slot 1: Parse + bounds validation
+        const int layer = ins[1];
+        const int start_blk = ins[3];
+        const int end_blk = ins[4];
+        if (unsigned(layer) >= unsigned(kLayers) || ins[2] != 0 ||
+            start_blk < 0 || end_blk < start_blk || end_blk > kHiddenBlocks ||
+            ins[5] != 0) {
+            asm volatile("trap;");
+        }
+
+        const int num_tiles = end_blk - start_blk;
+        const bf16 *weights = g.o_proj_weights.ptr(0, layer, start_blk * kTile, 0);
+
+        // Slot 2: Dual-stage pre-wait weight prefetch + Cross-SM wait on all 16 attn heads
+        if (num_tiles > 0) {
+            Loader::load(sp.stages, 0, weights, kTile * kHidden);
+        }
+        if (num_tiles > 1) {
+            Loader::load(sp.stages, 1, weights + size_t(kTile * kHidden), kTile * kHidden);
+        }
+        megakernel::await_count(counter(g, layer, Reduction, 0), kQueryHeads);
+
+        // Slot 3: Stage attn_out activation vector into SMEM
+        gemv::load_x_to_smem<kHidden>(sp.x_smem, g.attn_out.raw_ptr);
+
+        // Slot 4 & 5: Double-buffered cp.async GEMV + BF16 residual add
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+
+        for (int tile = 0; tile < num_tiles; ++tile) {
+            const int stage = tile & 1;
+
+            if (tile + 1 < num_tiles) {
+                Loader::template wait_pending<1>();
+            } else {
+                Loader::wait_all();
+            }
+            const bf16 *tile_w = Loader::stage_ptr(sp.stages, stage);
+            const float val = gemv::dot_smem<kHidden>(tile_w + size_t(warp) * kHidden, sp.x_smem);
+            if (lane == 0) {
+                const int row = (start_blk + tile) * kTile + warp;
+                g.hidden_states.raw_ptr[row] =
+                    __hadd(g.hidden_states.raw_ptr[row], __float2bfloat16_rn(val));
+            }
+            if (tile + 2 < num_tiles) {
+                __syncthreads();
+                Loader::load(sp.stages, stage,
+                             weights + size_t(tile + 2) * kTile * kHidden,
+                             kTile * kHidden);
+            }
+        }
+
+        // Slot 6: Publish completed hidden tiles
+        megakernel::publish_count(counter(g, layer, OProj, 0), num_tiles);
+        return 0;
+    }
 };
 
-__device__ __forceinline__ void oproj_gemv_residual(
-    QwenGlobals& g,
-    SmemLayout&  smem
-) {
-    constexpr int TileM     = OPROJ_TILE_M;
-    constexpr int TileK     = OPROJ_TILE_K;
-    constexpr int HiddenDim = QwenMoeConfig::HIDDEN_DIM;
-    constexpr int NumWarps  = KernelConfig::NUM_WARPS;
-
-    auto& op_smem = *reinterpret_cast<OProjResidualSmem*>(smem.main_workspace);
-
-    struct ParsedInstruction {
-        int layer_idx;
-        int tile_M_idx;
-        int tile_N_start_idx;
-        int tile_N_end_idx;
-        int reduction_block_idx;
-        int num_blocks;
-
-        __device__ __forceinline__ ParsedInstruction(int32_t* smem_inst) {
-            layer_idx            = smem_inst[1];
-            tile_M_idx           = smem_inst[2];
-            tile_N_start_idx     = smem_inst[3];
-            tile_N_end_idx       = smem_inst[4];
-            reduction_block_idx  = smem_inst[5];
-            num_blocks           = tile_N_end_idx - tile_N_start_idx;
-        }
-    };
-
-    __syncthreads();
-    ParsedInstruction inst(smem.instruction);
-    __syncthreads();
-
-    int tid = threadIdx.x;
-
-    {
-        int wait_opcode_idx = 2;
-        auto barriers = g.get_barrier();
-        const int32_t* bar = &barriers(inst.layer_idx, wait_opcode_idx, 0);
-        barrier_wait(bar, QwenMoeConfig::NUM_Q_HEADS);
-    }
-    __syncthreads();
-
-    {
-        auto t_g_attn = g.get_attn_out();
-        auto t_s_act = make_tensor(
-            make_smem_ptr(op_smem.inputs.activation),
-            make_shape(Int<QwenMoeConfig::HIDDEN_DIM>{}),
-            LayoutRight{}
-        );
-        load_tile_async(t_g_attn, t_s_act);
-    }
-    cp_async_fence();
-    cp_async_wait<0>();
-    __syncthreads();
-
-    auto t_g_layer = g.get_o_weight()(inst.layer_idx, _, _);
-    auto t_g_hidden = g.get_hidden_state();
-
-    auto t_s_input = make_tensor(
-        make_smem_ptr(op_smem.inputs.activation),
-        make_shape(Int<TileK>{}),
-        LayoutRight{}
-    );
-    auto t_s_reduce = make_tensor(
-        make_smem_ptr(op_smem.misc.reduction_workspace),
-        make_shape(Int<NumWarps>{}),
-        LayoutRight{}
-    );
-    auto t_s_output = make_tensor(
-        make_smem_ptr(op_smem.misc.gemv_output),
-        make_shape(Int<TileM>{}),
-        LayoutRight{}
-    );
-
-    int total_blocks = inst.num_blocks;
-    if (total_blocks > 0) {
-        int global_block_idx = inst.tile_N_start_idx;
-        const bfloat16_t* d_tile_ptr = t_g_layer.data().get() + static_cast<long>(global_block_idx) * TileM * TileK;
-        auto t_g_tile = make_tensor(make_gmem_ptr(d_tile_ptr), make_shape(Int<TileM>{}, Int<TileK>{}), LayoutRight{});
-        auto t_s_tile = make_tensor(make_smem_ptr(op_smem.weights.stage_0), make_shape(Int<TileM>{}, Int<TileK>{}), LayoutRight{});
-        load_tile_async(t_g_tile, t_s_tile);
-        cp_async_fence();
-    }
-
-    for (int i = 0; i < total_blocks; ++i) {
-        int stage_curr  = i % 2;
-        int stage_next  = (i + 1) % 2;
-        int global_block_idx = inst.tile_N_start_idx + i;
-        int row_start = global_block_idx * TileM;
-
-        if (i + 1 < total_blocks) {
-            int next_global_block_idx = inst.tile_N_start_idx + (i + 1);
-            const bfloat16_t* d_next_ptr = t_g_layer.data().get() + static_cast<long>(next_global_block_idx) * TileM * TileK;
-            bfloat16_t* stage_next_ptr = (stage_next == 0) ? op_smem.weights.stage_0 : op_smem.weights.stage_1;
-            auto t_g_next = make_tensor(make_gmem_ptr(d_next_ptr), make_shape(Int<TileM>{}, Int<TileK>{}), LayoutRight{});
-            auto t_s_next = make_tensor(make_smem_ptr(stage_next_ptr), make_shape(Int<TileM>{}, Int<TileK>{}), LayoutRight{});
-            load_tile_async(t_g_next, t_s_next);
-            cp_async_fence();
-        }
-
-        if (i + 1 < total_blocks) {
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
-        }
-        __syncthreads();
-
-        bfloat16_t* smem_weight_curr = (stage_curr == 0) ? op_smem.weights.stage_0 : op_smem.weights.stage_1;
-        auto t_s_weight_curr = make_tensor(
-            make_smem_ptr(smem_weight_curr),
-            make_shape(Int<TileM>{}, Int<TileK>{}),
-            LayoutRight{}
-        );
-        compute_gemv_tile<NumWarps, TileM, TileK>(
-            t_s_input,
-            t_s_weight_curr,
-            t_s_reduce,
-            t_s_output
-        );
-        __syncthreads();
-
-        bool row_valid = (tid < TileM);
-        int row_in_tile = tid;
-        int global_row = row_start + row_in_tile;
-
-        if (row_valid && global_row < HiddenDim) {
-            float gemv_val = t_s_output(row_in_tile);
-            float res_val = static_cast<float>(t_g_hidden(global_row));
-            t_g_hidden(global_row) = static_cast<bfloat16_t>(gemv_val + res_val);
-        }
-
-        __syncthreads();
-
-        if (tid == 0) {
-            int my_opcode_idx = 3;
-            auto barriers = g.get_barrier();
-            barrier_publish(&barriers(inst.layer_idx, my_opcode_idx, 0), 1);
-        }
-    }
-}
-
-}  // namespace megakernel
+}  // namespace qwen_moe

@@ -1,25 +1,29 @@
 """Instruction definitions for Qwen2.5 3B A100 single-batch decode."""
+from qimeng_megakernel.models.instruction import Instruction
 from dataclasses import dataclass
 
-from qimeng_megakernel.models.instruction import Instruction
-from ..model_config import Qwen2Config
+from ..model_config import MAX_PARTIALS, Qwen2Config
 
-# Granularity constants: single source of truth for instruction_defs and scheduler arithmetic.
+# Granularity constants shared by instruction_defs and scheduler arithmetic.
 TILE_M_GRANULARITY = 1
 TILE_N_GRANULARITY = 16
-NUM_DOWNPROJ_SPLIT_K = 4
-SPLIT_K_GRANULARITY = 2752
-UPGATE_SIGNAL_BUCKETS = NUM_DOWNPROJ_SPLIT_K
-UPGATE_BLOCKS_PER_SIGNAL_BUCKET = SPLIT_K_GRANULARITY // TILE_N_GRANULARITY
-ATTENTION_REDUCTION_WORKSPACE_CAPACITY = 25
-DOWNPROJ_BARRIER_COUNT = (
-    Qwen2Config.hidden_size // TILE_N_GRANULARITY
-) * NUM_DOWNPROJ_SPLIT_K
-assert Qwen2Config.intermediate_size == (
-    NUM_DOWNPROJ_SPLIT_K * SPLIT_K_GRANULARITY
+# UpGate publishes five 2048-wide buckets and one 768-wide tail.
+UPGATE_BUCKET_WIDTH = 2048
+UPGATE_BLOCKS_PER_SIGNAL_BUCKET = tuple(
+    min(UPGATE_BUCKET_WIDTH, Qwen2Config.intermediate_size - start) // TILE_N_GRANULARITY
+    for start in range(0, Qwen2Config.intermediate_size, UPGATE_BUCKET_WIDTH)
 )
-assert SPLIT_K_GRANULARITY % TILE_N_GRANULARITY == 0
+EXPECTED_DOWNPROJ_ARRIVALS = Qwen2Config.hidden_size // TILE_N_GRANULARITY
 
+# Compatibility aliases imported by prefill and preprocess.
+DOWNPROJ_BARRIER_COUNT = EXPECTED_DOWNPROJ_ARRIVALS
+ATTENTION_REDUCTION_WORKSPACE_CAPACITY = MAX_PARTIALS
+NUM_DOWNPROJ_SPLIT_K = 1
+SPLIT_K_GRANULARITY = Qwen2Config.intermediate_size
+
+# Opcode-to-barrier-row mapping matching decode_kernel/instruction_list.cuh::BARRIER_ROW. Only the
+# seven opcodes in this instruction layout may be mapped; keeping the bounds here
+# prevents an invalid opcode from silently indexing an unrelated barrier row.
 FIRST_OPCODE = 1
 LAST_OPCODE = 7
 
@@ -60,11 +64,10 @@ class RMS_QKVProj_GEMV_RoPE(Instruction):
 @dataclass
 class DecodeAttentionSplitKV(Instruction):
     """
-    Decode attention, split-kv by KV head (A100). One instruction = (kv_head_idx, partial_idx);
-    handles gqa_ratio Q heads over a slice of the KV sequence.
+    Process one KV slice for all query heads mapped to a KV head.
     """
     layer_idx: int
-    kv_head_idx: int  # 0 .. num_key_value_heads - 1
+    kv_head_idx: int
     num_partials: int
     partial_idx: int
 
@@ -97,6 +100,9 @@ class DecodeAttentionReduction(Instruction):
 
 @dataclass
 class OProj_GEMV_Residual(Instruction):
+    """
+    o proj gemv residual
+    """
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
@@ -116,6 +122,9 @@ class OProj_GEMV_Residual(Instruction):
 
 @dataclass
 class RMS_UpGateProj_GEMV_SiLU(Instruction):
+    """
+    rmsnorm + up gate proj gemv + silu
+    """
     layer_idx: int
     tile_M_idx: int
     tile_N_block_idxs: list[int]
@@ -133,15 +142,10 @@ class RMS_UpGateProj_GEMV_SiLU(Instruction):
 
 @dataclass
 class DownProj_GEMV_Residual(Instruction):
-    """Consume one UpGate bucket and accumulate one split-K contribution."""
+    """One output tile across the full intermediate dimension."""
+
     layer_idx: int
-    tile_M_idx: int
-    tile_N_start_idx: int
-    tile_N_end_idx: int
-    split_K_idx: int
-    tile_M_granularity: int = TILE_M_GRANULARITY
-    tile_N_granularity: int = TILE_N_GRANULARITY
-    split_K_granularity: int = SPLIT_K_GRANULARITY
+    tile_N_idx: int
 
     @classmethod
     def opcode(cls) -> int:

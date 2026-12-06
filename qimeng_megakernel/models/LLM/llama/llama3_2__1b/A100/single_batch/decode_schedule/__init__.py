@@ -8,7 +8,14 @@ from .model_config import LlamaConfig
 
 ModelConfig = LlamaConfig
 
+# The shared decode loop delegates both scheduling and barrier lifecycle to
+# this route. The prebuilt VM still fetches its static instruction table.
+STATIC_MEGAKERNEL = True
+FUSED_GREEDY_STEPS = True
+
 __all__ = [
+    "FUSED_GREEDY_STEPS",
+    "call_mk_greedy",
     "Globals",
     "ModelConfig",
     "LlamaConfig",
@@ -23,6 +30,8 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    if name == "call_mk_greedy":
+        return importlib.import_module(".mk_kernel", __name__).call_mk_greedy
     if name == "fused_operations":
         return importlib.import_module(".fused.operations", __name__)
     if name == "layer_scheduler":

@@ -91,8 +91,7 @@ def fused_rms_qkvproj_gemv_rope(globs: Globals, layer_idx: int) -> None:
         globs.k_cache[layer_idx, 0, pos_id, :, :].copy_(k_slot)
         globs.v_cache[layer_idx, 0, pos_id, :, :].copy_(v_slot)
     else:
-        # Hopper uses the fused four-dimensional layout (L, S, n_kv, hd)
-        # expected by the ThunderKittens kernel.
+        # 4D layout (L, S, n_kv, hd).
         globs.k_cache[layer_idx, pos_id, :, :].copy_(k_slot)
         globs.v_cache[layer_idx, pos_id, :, :].copy_(v_slot)
 
@@ -130,7 +129,7 @@ def fused_decode_attention(globs: Globals, layer_idx: int) -> None:
         k_full = kc[layer_idx, 0, :seq_len, :, :].float()
         v_full = vc[layer_idx, 0, :seq_len, :, :].float()
     else:
-        # Hopper 4D (L, S, n_kv, hd)
+        # 4D layout (L, S, n_kv, hd)
         k_full = kc[layer_idx, :seq_len, :, :].float()
         v_full = vc[layer_idx, :seq_len, :, :].float()
     if globs.attn_out is not None:

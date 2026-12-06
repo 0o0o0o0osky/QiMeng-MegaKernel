@@ -1,125 +1,146 @@
-// Router GEMV (opcode 8): one output row per scheduled expert.
-// Slot 0 publishes completed logits; one designated instruction also stores the
-// normalized hidden vector and publishes slot 1 for both expert branches.
-#include "globals.cuh"
-#include "qwen_moe_config.cuh"
-#include "kernel_config.cuh"
-#include "instruction_list.cuh"
-#include "utils.cuh"
+#pragma once
 
-#include <cute/tensor.hpp>
-namespace megakernel {
+#include "include/barrier.cuh"
+#include "include/gemv/sm80_gemv.cuh"
 
-using namespace cute;
+// ============================================================================
+// Opcode 8 — Router_GEMV
+//   ins = [8, layer, expert_start, expert_end, write_normed_hidden, gran(1)]
+//
+// All 16 warps (512 threads) cooperate across K = 2048 (4 bf16/thread):
+//   - 2-step reference BF16 RMSNorm (optionally published to normed_hidden_states)
+//   - FP32 dot product per expert into router_logits_buf
+// ============================================================================
 
-constexpr int ROUTER_EXPECTED_O_PROJ_BLOCKS = QwenMoeConfig::HIDDEN_DIM / 16;
+namespace qwen_moe {
 
-struct RouterGemvSmem {
-    alignas(128) bfloat16_t normed[QwenMoeConfig::HIDDEN_DIM];
-    alignas(128) float reduction_workspace[KernelConfig::NUM_WARPS];
-};
+template <class Config, class Step>
+struct RouterGemvOp {
+    static constexpr int opcode = RouterGemv;
+    static constexpr bool publishes_barrier = false;
 
-__device__ __forceinline__ void router_gemv(
-    QwenGlobals& g,
-    SmemLayout&   smem
-) {
-    struct ParsedInstruction {
-        int layer_idx;
-        int tile_N_start_idx;
-        int tile_N_end_idx;
-        int write_normed_hidden;
-        int tile_N_granularity;
-        __device__ __forceinline__ explicit ParsedInstruction(const int32_t* inst) {
-            layer_idx        = inst[1];
-            tile_N_start_idx = inst[2];
-            tile_N_end_idx   = inst[3];
-            write_normed_hidden = inst[4];
-            tile_N_granularity = inst[5];
-        }
+    static constexpr int kColsPerWarp = kHidden / kWarps;  // 128
+    static constexpr int kColsPerThread = kColsPerWarp / 32;  // 4
+    static_assert(kColsPerThread == 4 && kHidden == kWarps * 32 * 4);
+
+    struct alignas(128) scratchpad {
+        alignas(16) float partials[kWarps];
     };
 
-    ParsedInstruction inst(smem.instruction);
-    int tid       = threadIdx.x;
-    constexpr int NumWarps = KernelConfig::NUM_WARPS;
-    constexpr int HiddenDim = QwenMoeConfig::HIDDEN_DIM;
-    constexpr int NumExperts = QwenMoeConfig::NUM_EXPERTS;
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
 
-    int start_e = inst.tile_N_start_idx * inst.tile_N_granularity;
-    int end_e   = min(inst.tile_N_end_idx * inst.tile_N_granularity, NumExperts);
-
-    auto& op_smem = *reinterpret_cast<RouterGemvSmem*>(smem.main_workspace);
-
-    {
-        constexpr int OPROJ_BARRIER_ROW = 3;  // opcode 4 - 1
-        auto barriers = g.get_barrier();
-        const int32_t* bar = &barriers(inst.layer_idx, OPROJ_BARRIER_ROW, 0);
-        barrier_wait(bar, ROUTER_EXPECTED_O_PROJ_BLOCKS);
-    }
-    __syncthreads();
-
-    auto t_g_hidden = g.get_hidden_state();
-    auto t_g_mlp_norm = g.get_mlp_norm_weight()(inst.layer_idx, _);
-    auto t_s_norm = make_tensor(
-        make_smem_ptr(op_smem.normed),
-        make_shape(Int<HiddenDim>{}),
-        LayoutRight{}
-    );
-    auto t_s_reduce = make_tensor(
-        make_smem_ptr(op_smem.reduction_workspace),
-        make_shape(Int<NumWarps>{}),
-        LayoutRight{}
-    );
-    rms_norm<NumWarps>(t_g_hidden, t_g_mlp_norm, t_s_norm, g.rms_norm_eps, t_s_reduce);
-    __syncthreads();
-
-    if (inst.write_normed_hidden) {
-        for (int d = tid; d < HiddenDim; d += blockDim.x) {
-            g.normed_hidden_states_ptr[d] = op_smem.normed[d];
+        // Slot 1: Parse + bounds validation
+        const int layer = ins[1];
+        const int expert_start = ins[2];
+        const int expert_end = ins[3];
+        const int write_normed = ins[4];
+        if (unsigned(layer) >= unsigned(kLayers) ||
+            expert_start < 0 || expert_end < expert_start ||
+            expert_end > kNumExperts || unsigned(write_normed) > 1) {
+            asm volatile("trap;");
         }
-    }
-    __syncthreads();
 
-    float* logits_out = g.router_logits_buf_ptr;  // [num_experts], shared across layers
-    const bfloat16_t* router_base = g.get_router_weight().data().get()
-        + static_cast<long>(inst.layer_idx) * NumExperts * HiddenDim;
+        // Slot 2: Wait for full o_proj residual
+        megakernel::await_count(counter(g, layer, OProj, 0), kHiddenBlocks);
 
-    // The latency schedule assigns one expert per instruction; the loop keeps
-    // the serialized instruction valid if a later schedule coarsens adjacent rows.
-    for (int e = start_e; e < end_e; ++e) {
-        const bfloat16_t* w_row = router_base + static_cast<long>(e) * HiddenDim;
-        float partial = 0.0f;
-        constexpr int VecElems = 4;  // 4 * bf16 = 8B = uint2
-        constexpr int NumVec = HiddenDim / VecElems;
-        if (tid < NumVec) {
-            const uint2 w_pack = reinterpret_cast<const uint2*>(w_row)[tid];
-            const uint2 x_pack = reinterpret_cast<const uint2*>(op_smem.normed)[tid];
-            const bfloat16_t* wv = reinterpret_cast<const bfloat16_t*>(&w_pack);
-            const bfloat16_t* xv = reinterpret_cast<const bfloat16_t*>(&x_pack);
-            #pragma unroll
-            for (int i = 0; i < VecElems; ++i) {
-                partial += float(wv[i]) * float(xv[i]);
-            }
+        // Slot 3: Cooperative CTA-wide RMSNorm (4 bf16 per thread, coalesced 8B)
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int col_base = tid * 4;
+
+        const gemv::Vector4 act_v =
+            *reinterpret_cast<const gemv::Vector4 *>(g.hidden_states.raw_ptr + col_base);
+        const gemv::Vector4 norm_w =
+            *reinterpret_cast<const gemv::Vector4 *>(
+                g.mlp_norm_weights.ptr(0, 0, layer, col_base));
+
+        float act[4];
+        float sq = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            act[j] = __bfloat162float(act_v.x[j]);
+            sq = fmaf(act[j], act[j], sq);
         }
-        float dot = block_reduce_sum<NumWarps>(partial, t_s_reduce);
-        if (tid == 0) {
-            logits_out[e] = dot;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            sq += __shfl_xor_sync(0xffffffffu, sq, d);
+        }
+        if (lane == 0) {
+            sp.partials[warp] = sq;
         }
         __syncthreads();
-    }
 
-    if (tid == 0 && start_e < end_e) {
-        constexpr int ROUTER_GEMV_BARRIER_ROW = 7;  // opcode 8 - 1
-        auto barriers = g.get_barrier();
-        barrier_publish(
-            &barriers(inst.layer_idx, ROUTER_GEMV_BARRIER_ROW, 0),
-            end_e - start_e
-        );
-        if (inst.write_normed_hidden) {
-            barrier_publish(
-                &barriers(inst.layer_idx, ROUTER_GEMV_BARRIER_ROW, 1), 1
-            );
+        float full_sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            full_sum += sp.partials[w];
         }
-    }
-}
+        const float rms_scale = rsqrtf(full_sum / float(kHidden) + g.rms_norm_eps);
 
-}  // namespace megakernel
+        float normed[4];
+        gemv::Vector4 normed_bf;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const bf16 n = __hmul(__float2bfloat16_rn(act[j] * rms_scale), norm_w.x[j]);
+            normed_bf.x[j] = n;
+            normed[j] = __bfloat162float(n);
+        }
+
+        if (write_normed) {
+            *reinterpret_cast<gemv::Vector4 *>(g.normed_hidden_states.raw_ptr + col_base) =
+                normed_bf;
+        }
+        __syncthreads();
+        // Publish normed_hidden_states immediately so SharedUpGate CTAs unblock
+        // while router GEMV finishes computing its expert logits.
+        if (write_normed && tid == 0) {
+            megakernel::publish_count_lane(counter(g, layer, RouterGemv, 1), 1);
+        }
+
+        // Slot 4 & 5: FP32 dot product per expert
+        for (int e = expert_start; e < expert_end; ++e) {
+            const gemv::Vector4 rw =
+                *reinterpret_cast<const gemv::Vector4 *>(
+                    g.router_weights.ptr(0, layer, e, col_base));
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc = fmaf(__bfloat162float(rw.x[j]), normed[j], acc);
+            }
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                acc += __shfl_xor_sync(0xffffffffu, acc, d);
+            }
+            if (lane == 0) {
+                sp.partials[warp] = acc;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float logit = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w) {
+                    logit += sp.partials[w];
+                }
+                g.router_logits_buf.raw_ptr[e] = logit;
+            }
+            if (e + 1 < expert_end) {
+                __syncthreads();
+            }
+        }
+
+        // Slot 6: Publish router logits (slot 0) — thread 0 owns both the stores and release
+        if (tid == 0) {
+            const int count = expert_end - expert_start;
+            if (count > 0) {
+                megakernel::publish_count_lane(counter(g, layer, RouterGemv, 0), count);
+            }
+        }
+        __syncthreads();
+        return 0;
+    }
+};
+
+}  // namespace qwen_moe

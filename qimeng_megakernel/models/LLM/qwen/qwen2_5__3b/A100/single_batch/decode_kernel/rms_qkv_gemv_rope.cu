@@ -1,317 +1,135 @@
-#include "globals.cuh"
-#include "qwen_config.cuh"
-#include "kernel_config.cuh"
-#include "instruction_list.cuh"
-#include "utils.cuh"
+#pragma once
 
-#include <cute/tensor.hpp>
-#include <cute/arch/copy_sm80.hpp>
+#include "include/barrier.cuh"
+#include "include/gemv/sm80_gemv.cuh"
 
-namespace megakernel {
+// ============================================================================
+// rms_qkv_gemv_rope.cu: Fused RMSNorm + QKV GEMV + QKV bias + interleaved RoPE
+// + KV cache append for Qwen2.5-3B A100 single-batch decode.
+// ============================================================================
 
-using namespace cute;
+namespace qwen25 {
 
-// Tile configuration for the QKV GEMV.
-constexpr int RMS_QKV_TILE_M = KernelConfig::NUM_WARPS;
-constexpr int RMS_QKV_TILE_K =
-    DecodeScheduleConfig::HIDDEN_GEMV_K_SEGMENT;
-constexpr int RMS_QKV_K_SEGMENTS =
-    QwenConfig::HIDDEN_DIM / RMS_QKV_TILE_K;
+template <class Config, class Step>
+struct RmsQkvGemvRopeOp {
+    static constexpr int opcode = Qkv;
+    static constexpr bool publishes_barrier = false;
 
-static_assert(RMS_QKV_TILE_K > 0);
-static_assert(QwenConfig::HIDDEN_DIM % RMS_QKV_TILE_K == 0,
-              "QKV hidden GEMV segment must exactly tile HIDDEN_DIM");
+    static constexpr int kStageBytes = kTile * kHidden * sizeof(bf16);
+    static_assert(Config::NUM_WARPS == kTile, "1 warp per output row");
 
-// Shared-memory layout used by the RMS+QKV GEMV+RoPE op,
-// carved out of SmemLayout::main_workspace.
-struct RmsQkvRopeSmem {
-    struct Weights {
-        alignas(128) bfloat16_t
-            stage_0[RMS_QKV_TILE_M * RMS_QKV_TILE_K];
-        alignas(128) bfloat16_t
-            stage_1[RMS_QKV_TILE_M * RMS_QKV_TILE_K];
+    struct alignas(128) scratchpad {
+        alignas(128) unsigned char stages[2 * kStageBytes];
+        alignas(16) bf16 act_smem[kHidden];
+        alignas(16) float warp_sq[Config::NUM_WARPS];
+        alignas(16) float rope_cos[kHeadDim];
+        alignas(16) float rope_sin[kHeadDim];
+        alignas(16) float block_out[2][kTile];
     };
 
-    struct Inputs {
-        alignas(128) bfloat16_t
-            activation[QwenConfig::HIDDEN_DIM];
-    };
+    static_assert(sizeof(scratchpad) <= size_t(Config::DYNAMIC_SHARED_MEMORY),
+                  "RmsQkvGemvRopeOp scratchpad exceeds DYNAMIC_SHARED_MEMORY budget");
 
-    struct Misc {
-        // One slot per warp is enough for reductions.
-        alignas(128) float reduction_workspace[KernelConfig::NUM_WARPS];
-        alignas(128) float gemv_output[RMS_QKV_TILE_M];
-    };
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+        using Loader = qimeng_megakernel::ampere::gemv::CpAsyncTiles<kStageBytes, 2, Config::NUM_THREADS>;
+        using qimeng_megakernel::ampere::gemv::dot_warp;
+        using qimeng_megakernel::ampere::gemv::rms_norm_to_smem;
 
-    Weights weights;
-    Inputs  inputs;
-    Misc    misc;
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
+
+        // Slot 1: Parse + bounds validation
+        const int layer = ins[1];
+        const int begin = ins[3];
+        const int end = ins[4];
+        if (unsigned(layer) >= unsigned(kLayers) || ins[2] != 0 ||
+            begin < 0 || end < begin || end > kQkvTotalBlocks) {
+            asm volatile("trap;");
+        }
+
+        const int tid = threadIdx.x;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int num_tiles = end - begin;
+        const bf16 *weights =
+            g.qkv_weights.raw_ptr + (size_t(layer) * kQkvDim + size_t(begin) * kTile) * kHidden;
+
+        // Slot 2: Pre-wait weight / norm / RoPE prefetch + dependency wait
+        const uint2 norm_w =
+            reinterpret_cast<const uint2 *>(g.attn_norm_weights.raw_ptr + size_t(layer) * kHidden)[tid];
+        if (tid < kHeadDim) {
+            sp.rope_cos[tid] = g.rope_cos.raw_ptr[size_t(g.pos_id) * kHeadDim + tid];
+        } else if (tid < 2 * kHeadDim) {
+            const int d = tid - kHeadDim;
+            sp.rope_sin[d] = g.rope_sin.raw_ptr[size_t(g.pos_id) * kHeadDim + d];
+        }
+        if (num_tiles > 0) {
+            Loader::load(sp.stages, 0, weights, kTile * kHidden);
+        }
+        if (layer > 0) {
+            megakernel::await_count(
+                g.counter(layer - 1, BARRIER_ROW(DownProj), 0), kDownTotal);
+        } else if constexpr (Step::fused_greedy) {
+            megakernel::await_count(g.step_sync, g.step + 1);
+        } else {
+            __syncthreads();
+        }
+
+        // Slot 3: Pre-Fusion (cooperative RMSNorm into SMEM)
+        rms_norm_to_smem<kHidden, Config::NUM_THREADS>(
+            g.hidden_states.raw_ptr, norm_w, g.rms_norm_eps, sp.act_smem, sp.warp_sq);
+
+        // Slot 4 & 5: Pipelined cp.async GEMV + QKV bias + interleaved RoPE + store
+        const bf16 *bias_layer = g.qkv_bias.raw_ptr + size_t(layer) * kQkvDim;
+        for (int tile = 0; tile < num_tiles; ++tile) {
+            const int stage = tile & 1;
+            const int blk = begin + tile;
+
+            if (tile + 1 < num_tiles) {
+                Loader::load(sp.stages, (tile + 1) & 1,
+                             weights + size_t(tile + 1) * kTile * kHidden,
+                             kTile * kHidden);
+                Loader::template wait_pending<1>();
+            } else {
+                Loader::wait_all();
+            }
+            const bf16 *tile_w = Loader::stage_ptr(sp.stages, stage);
+
+            float val = dot_warp<kHidden>(sp.act_smem, tile_w + size_t(warp) * kHidden);
+            if (lane == 0) {
+                val += __bfloat162float(bias_layer[size_t(blk) * kTile + warp]);
+                sp.block_out[stage][warp] = val;
+            }
+            __syncthreads();
+
+            if (tid < kTile) {
+                float v = sp.block_out[stage][tid];
+                if (blk < kVBlockStart) {
+                    const int d = (blk % kQkvBlocksPerHead) * kTile + tid;
+                    const float pair = sp.block_out[stage][tid ^ 1];
+                    const float sign = (tid & 1) ? 1.0f : -1.0f;
+                    v = fmaf(sign * pair, sp.rope_sin[d], v * sp.rope_cos[d]);
+                }
+                const bf16 out_bf = __float2bfloat16_rn(v);
+                if (blk < kKBlockStart) {
+                    g.q_post_rope.raw_ptr[blk * kTile + tid] = out_bf;
+                } else if (blk < kVBlockStart) {
+                    const int idx = (blk - kKBlockStart) * kTile + tid;
+                    *g.k_cache.ptr(layer, g.pos_id, idx / kHeadDim, idx % kHeadDim) = out_bf;
+                } else {
+                    const int idx = (blk - kVBlockStart) * kTile + tid;
+                    *g.v_cache.ptr(layer, g.pos_id, idx / kHeadDim, idx % kHeadDim) = out_bf;
+                }
+            }
+            // Publish each block immediately so Attention can start as soon as its heads finish.
+            __syncthreads();
+            if (tid == 0) {
+                megakernel::publish_count_lane(
+                    g.counter(layer, BARRIER_ROW(opcode), blk / kQkvBlocksPerHead), 1);
+            }
+        }
+        return 0;
+    }
 };
 
-static_assert(sizeof(RmsQkvRopeSmem) <= KernelConfig::SHARED_MEMORY_SIZE,
-              "QKV workspace exceeds the selected Ampere CTA budget");
-
-// ========================================================================
-// 1. Kernel Implementation (1x16 pipeline: 16 warps, double-buffer G2S,
-//    S2R + register GEMV; fusion points: after G2S [RMS], after R2S [RoPE+write])
-//    SlicedK is fixed inside (no template at call site).
-// ========================================================================
-__device__ __forceinline__ void rms_qkv_gemv_rope(
-    QwenGlobals& g,
-    SmemLayout&   smem
-) {
-    struct ParsedInstruction {
-        int layer_idx;
-        int tile_M_idx;
-        int start_block_idx;
-        int end_block_idx;
-        int iters;
-        // Python serializes RMS_QKV_GEMV_RoPE as:
-        // [opcode, layer_idx, tile_M_idx, tile_N_start_idx, tile_N_end_idx, tile_M_granularity, tile_N_granularity]
-        // Indices:  0       1           2            3                4             5                    6
-        __device__ __forceinline__ explicit ParsedInstruction(
-            const int32_t* smem_inst
-        ) {
-            layer_idx       = smem_inst[1];
-            tile_M_idx      = smem_inst[2];  // Not used in this kernel (always processing full tiles)
-            start_block_idx = smem_inst[3];  // tile_N_start_idx
-            end_block_idx   = smem_inst[4];  // tile_N_end_idx
-            iters           = end_block_idx - start_block_idx;
-        }
-    };
-
-    ParsedInstruction inst(smem.instruction);
-
-    int tid = threadIdx.x;
-
-    constexpr int TileM        = RMS_QKV_TILE_M;
-    constexpr int TileK        = RMS_QKV_TILE_K;
-    constexpr int HeadDim      = QwenConfig::HEAD_DIM;
-    constexpr int TilesPerHead = HeadDim / TileM;
-
-    constexpr int Q_End = QwenConfig::NUM_Q_HEADS * HeadDim;
-    constexpr int K_End = Q_End + QwenConfig::NUM_KV_HEADS * HeadDim;
-    constexpr int V_End = K_End + QwenConfig::NUM_KV_HEADS * HeadDim;
-    constexpr int DownProjContributions =
-        (QwenConfig::HIDDEN_DIM / TileM) *
-        (QwenConfig::INTERM_DIM /
-         DecodeScheduleConfig::DOWN_PROJ_SPLIT_K_GRANULARITY);
-
-    // View of the op-specific shared memory.
-    auto& op_smem = *reinterpret_cast<RmsQkvRopeSmem*>(smem.main_workspace);
-
-    // ========================================================================
-    // Weight prefetch before barrier (overlap HBM with upstream spin)
-    // ========================================================================
-    auto t_g_qkv_w = g.get_qkv_weight()(inst.layer_idx, _, _);
-    auto t_g_qkv_bias = g.get_qkv_bias()(inst.layer_idx, _);
-
-    int total_tiles = inst.iters;
-    int total_work = total_tiles * RMS_QKV_K_SEGMENTS;
-
-    if (total_tiles > 0) {
-        int global_tile_idx = inst.start_block_idx;
-        for (int row = 0; row < TileM; ++row) {
-            const bfloat16_t* row_g = t_g_qkv_w.data().get()
-                + static_cast<long>(global_tile_idx) * TileM * QwenConfig::HIDDEN_DIM + row * QwenConfig::HIDDEN_DIM;
-            bfloat16_t* row_s = op_smem.weights.stage_0 + row * TileK;
-            auto t_g_row = make_tensor(make_gmem_ptr(row_g), make_shape(Int<TileK>{}), LayoutRight{});
-            auto t_s_row = make_tensor(make_smem_ptr(row_s), make_shape(Int<TileK>{}), LayoutRight{});
-            load_tile_async(t_g_row, t_s_row);
-        }
-        cp_async_fence();
-    }
-    __syncthreads();
-
-    // ========================================================================
-    // Barrier Wait (prior layer DownProj complete)
-    // ========================================================================
-    if (inst.layer_idx > 0 && tid == 0) {
-        int prev_layer  = inst.layer_idx - 1;
-        int wait_opcode = BARRIER_ROW(OPCODE_DOWN_PROJ_RESIDUAL);
-        int wait_slot   = 0;
-
-        auto t_barriers_wait = g.get_barrier();
-        int32_t* bar_ptr = &t_barriers_wait(prev_layer, wait_opcode, wait_slot);
-
-        barrier_wait(bar_ptr, DownProjContributions);
-    }
-    __syncthreads();
-
-    auto t_g_input = g.get_hidden_state();
-    auto t_g_rms_w = g.get_attn_norm()(inst.layer_idx, _);
-    auto t_g_q_out = g.get_q_post_rope();
-    auto t_g_k_cache = g.get_k_cache()(inst.layer_idx, 0, _, _, _);
-    auto t_g_v_cache = g.get_v_cache()(inst.layer_idx, 0, _, _, _);
-    auto t_g_rope_cos = g.get_rope_cos()(g.pos_id, _);
-    auto t_g_rope_sin = g.get_rope_sin()(g.pos_id, _);
-
-    auto t_s_norm = make_tensor(
-        make_smem_ptr(op_smem.inputs.activation),
-        make_shape(Int<QwenConfig::HIDDEN_DIM>{}),
-        LayoutRight{}
-    );
-    auto t_reduce_workspace = make_tensor(
-        make_smem_ptr(op_smem.misc.reduction_workspace),
-        make_shape(Int<KernelConfig::NUM_WARPS>{}),
-        LayoutRight{}
-    );
-    auto t_s_gemv_out = make_tensor(
-        make_smem_ptr(op_smem.misc.gemv_output),
-        make_shape(Int<RMS_QKV_TILE_M>{}),
-        LayoutRight{}
-    );
-
-    auto t_barriers = g.get_barrier();
-
-    // Fusion 1 (after G2S): RMS norm (full activation read, then normalize).
-    rms_norm<KernelConfig::NUM_WARPS>(
-        t_g_input,
-        t_g_rms_w,
-        t_s_norm,
-        g.rms_norm_eps,
-        t_reduce_workspace
-    );
-
-    __syncthreads();
-
-    // ========================================================================
-    // Main Loop: flatten (N tile, hidden-K segment) into one double-buffered
-    // stream.  Segment zero initializes the FP32 row result; later segments
-    // accumulate into it.  The RoPE/write slot runs only after the final
-    // segment of each output tile.
-    // ========================================================================
-    for (int work = 0; work < total_work; ++work) {
-        int stage_curr = work % 2;
-        int stage_next = (work + 1) % 2;
-        int tile_offset = work / RMS_QKV_K_SEGMENTS;
-        int segment_idx = work % RMS_QKV_K_SEGMENTS;
-        int global_tile_idx = inst.start_block_idx + tile_offset;
-
-        // --- Phase 1: Issue next row-strided weight segment. ---
-        if (work + 1 < total_work) {
-            int next_work = work + 1;
-            int next_tile_offset = next_work / RMS_QKV_K_SEGMENTS;
-            int next_segment_idx = next_work % RMS_QKV_K_SEGMENTS;
-            int next_global_tile_idx =
-                inst.start_block_idx + next_tile_offset;
-            bfloat16_t* stage_next_ptr = (stage_next == 0) ? op_smem.weights.stage_0 : op_smem.weights.stage_1;
-            for (int row = 0; row < TileM; ++row) {
-                const bfloat16_t* row_g = t_g_qkv_w.data().get()
-                    + static_cast<long>(next_global_tile_idx) * TileM * QwenConfig::HIDDEN_DIM
-                    + row * QwenConfig::HIDDEN_DIM
-                    + next_segment_idx * TileK;
-                bfloat16_t* row_s = stage_next_ptr + row * TileK;
-                auto t_g_row = make_tensor(make_gmem_ptr(row_g), make_shape(Int<TileK>{}), LayoutRight{});
-                auto t_s_row = make_tensor(make_smem_ptr(row_s), make_shape(Int<TileK>{}), LayoutRight{});
-                load_tile_async(t_g_row, t_s_row);
-            }
-            cp_async_fence();
-        }
-
-        // --- Phase 2: Wait ---
-        if (work + 1 < total_work) {
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
-        }
-        __syncthreads();
-
-        // --- Phase 3: Compute (S2R + register GEMV + R2S) ---
-        bfloat16_t* smem_ptr_curr = (stage_curr == 0)
-            ? op_smem.weights.stage_0
-            : op_smem.weights.stage_1;
-
-        auto t_s_input_segment = make_tensor(
-            make_smem_ptr(op_smem.inputs.activation + segment_idx * TileK),
-            make_shape(Int<TileK>{}),
-            LayoutRight{}
-        );
-        auto t_s_tile_curr = make_tensor(
-            make_smem_ptr(smem_ptr_curr),
-            make_shape(Int<TileM>{}, Int<TileK>{}),
-            LayoutRight{}
-        );
-
-        if (segment_idx == 0) {
-            compute_gemv_tile<KernelConfig::NUM_WARPS, TileM, TileK>(
-                t_s_input_segment,
-                t_s_tile_curr,
-                t_reduce_workspace,
-                t_s_gemv_out
-            );
-        } else {
-            compute_gemv_tile<KernelConfig::NUM_WARPS, TileM, TileK, 1, true>(
-                t_s_input_segment,
-                t_s_tile_curr,
-                t_reduce_workspace,
-                t_s_gemv_out
-            );
-        }
-        __syncthreads();
-
-        if (segment_idx + 1 != RMS_QKV_K_SEGMENTS) {
-            continue;
-        }
-
-        // Phase 4: Epilogue (R2S) + Fusion 2: RoPE + global write.
-        int tid_inner = threadIdx.x;
-        bool row_valid = (tid_inner < TileM);
-        int row_in_tile    = tid_inner;
-        int global_row_idx = global_tile_idx * TileM + row_in_tile;
-        int head_dim_idx   = global_row_idx % HeadDim;
-
-        if (row_valid) {
-            float val = t_s_gemv_out(row_in_tile);
-            val += static_cast<float>(t_g_qkv_bias(global_row_idx));
-
-            constexpr unsigned mask =
-                (TileM == KernelConfig::WARP_SIZE)
-                    ? 0xffffffffu
-                    : (1u << TileM) - 1;
-            __syncwarp(mask);
-
-            if (global_row_idx < Q_End) {
-                float c = t_g_rope_cos(head_dim_idx);
-                float s = t_g_rope_sin(head_dim_idx);
-                val = apply_rope_interleaved<TileM>(
-                    val, c, s, tid_inner
-                );
-                t_g_q_out(global_row_idx) =
-                    static_cast<bfloat16_t>(val);
-            }
-            else if (global_row_idx < K_End) {
-                float c = t_g_rope_cos(head_dim_idx);
-                float s = t_g_rope_sin(head_dim_idx);
-                val = apply_rope_interleaved<TileM>(
-                    val, c, s, tid_inner
-                );
-                int k_head_idx =
-                    (global_row_idx - Q_End) / HeadDim;
-
-                t_g_k_cache(g.pos_id, k_head_idx, head_dim_idx) =
-                    static_cast<bfloat16_t>(val);
-            }
-            else if (global_row_idx < V_End) {
-                int v_head_idx =
-                    (global_row_idx - K_End) / HeadDim;
-
-                t_g_v_cache(g.pos_id, v_head_idx, head_dim_idx) =
-                    static_cast<bfloat16_t>(val);
-            }
-        }
-        __syncthreads();
-
-        // Release-publish after all CTA writers have reached the barrier.
-        if (tid_inner == 0) {
-             int head_idx = global_tile_idx / TilesPerHead;
-             barrier_publish(
-                 &t_barriers(inst.layer_idx,
-                             BARRIER_ROW(OPCODE_RMS_QKV_GEMV_ROPE),
-                             head_idx),
-                 1
-             );
-        }
-    }
-}
-} // namespace megakernel
+}  // namespace qwen25

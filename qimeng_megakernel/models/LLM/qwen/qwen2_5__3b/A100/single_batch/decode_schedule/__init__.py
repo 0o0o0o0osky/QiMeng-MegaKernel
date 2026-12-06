@@ -1,4 +1,4 @@
-"""Qwen2.5 3B A100 single-batch decode schedule."""
+"""Standard A100 single-batch decode-schedule interface."""
 from __future__ import annotations
 
 import importlib
@@ -8,13 +8,20 @@ from .model_config import Qwen2Config
 
 ModelConfig = Qwen2Config
 
+# The shared decode loop delegates both scheduling and barrier lifecycle to
+# this route. The prebuilt VM still fetches its static instruction table.
+STATIC_MEGAKERNEL = True
+FUSED_GREEDY_STEPS = True
+
 __all__ = [
+    "FUSED_GREEDY_STEPS",
+    "call_mk_greedy",
     "Globals",
     "ModelConfig",
     "Qwen2Config",
+    "STATIC_MEGAKERNEL",
     "fused_operations",
-    "layer_scheduler",
-    "instructions",
+    "fused_layer_scheduler",
     "instruction_defs",
     "scheduler",
     "python_vm",
@@ -23,12 +30,12 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    if name == "call_mk_greedy":
+        return importlib.import_module(".mk_kernel", __name__).call_mk_greedy
     if name == "fused_operations":
         return importlib.import_module(".fused.operations", __name__)
-    if name == "layer_scheduler":
+    if name == "fused_layer_scheduler":
         return importlib.import_module(".fused.layer_scheduler", __name__)
-    if name == "instructions":
-        return importlib.import_module(".instructions", __name__)
     if name == "instruction_defs":
         return importlib.import_module(".instructions.instruction_defs", __name__)
     if name == "scheduler":

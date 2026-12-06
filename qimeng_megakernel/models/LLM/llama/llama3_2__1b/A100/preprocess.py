@@ -1,4 +1,4 @@
-# A100 (Ampere) decode preprocess - cutlass/cute kernel path.
+# A100 (Ampere) decode preprocess (SM80).
 from __future__ import annotations
 from typing import Any
 import torch

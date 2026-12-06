@@ -1,181 +1,108 @@
-// Qwen1.5-MoE A100: routed expert UpGate + SiLU (opcode 11).
-// Processes one expert slice: RMSNorm(h) → GEMV(gate+up) → SiLU → routed_silu_buffer[expert_idx].
-// Adapted from shared_expert_upgate_silu.cu with per-expert weight indexing.
-#include "globals.cuh"
-#include "qwen_moe_config.cuh"
-#include "kernel_config.cuh"
-#include "instruction_list.cuh"
-#include "utils.cuh"
+#pragma once
 
-#include <cute/tensor.hpp>
-#include <cute/arch/copy_sm80.hpp>
+#include "include/barrier.cuh"
+#include "include/gemv/sm80_gemv.cuh"
 
-namespace megakernel {
+// ============================================================================
+// Opcode 12 — RoutedExpert_UpGate_SiLU
+//   ins = [12, layer, expert_slot, start_blk, end_blk,
+//          tile_M_gran(1), tile_N_gran(16)]
+// ============================================================================
 
-using namespace cute;
+namespace qwen_moe {
 
-struct RoutedUpGateSiLUSmem {
-    alignas(128) bfloat16_t activation[QwenMoeConfig::HIDDEN_DIM];
-    alignas(128) bfloat16_t weight_stage_0[16 * QwenMoeConfig::HIDDEN_DIM];
-    alignas(128) bfloat16_t weight_stage_1[16 * QwenMoeConfig::HIDDEN_DIM];
-    alignas(128) float gate_output[16];
-    alignas(128) float up_output[16];
-    alignas(128) float reduction_workspace[KernelConfig::NUM_WARPS];
-};
+template <class Config, class Step>
+struct RoutedUpGateOp {
+    static constexpr int opcode = RoutedUpGate;
+    static constexpr bool publishes_barrier = false;
 
-__device__ __forceinline__ void routed_expert_upgate_silu(
-    QwenGlobals& g,
-    SmemLayout&   smem
-) {
-    constexpr int TileM      = 16;
-    constexpr int TileK      = QwenMoeConfig::HIDDEN_DIM;       // 2048
-    constexpr int HiddenDim  = QwenMoeConfig::HIDDEN_DIM;       // 2048
-    constexpr int MoeIntermDim = QwenMoeConfig::MOE_INTERM_DIM; // 1408
-    constexpr int NumWarps   = KernelConfig::NUM_WARPS;         // 16
+    static constexpr int kStageBytes = kTile * kHidden * int(sizeof(bf16));  // 64 KiB
 
-    RoutedUpGateSiLUSmem& s = *reinterpret_cast<RoutedUpGateSiLUSmem*>(smem.main_workspace);
-
-    struct ParsedInstruction {
-        int layer_idx;
-        int expert_idx;
-        int tile_N_start_idx;
-        int tile_N_end_idx;
-        int tile_M_granularity;
-        int tile_N_granularity;
-        int num_blocks;
-
-        __device__ __forceinline__ ParsedInstruction(const int32_t* smem_inst) {
-            // serialize: [opcode, layer_idx, expert_idx, tile_N_start, tile_N_end,
-            //              tile_M_gran, tile_N_gran]
-            layer_idx          = smem_inst[1];
-            expert_idx         = smem_inst[2];
-            tile_N_start_idx   = smem_inst[3];
-            tile_N_end_idx     = smem_inst[4];
-            tile_M_granularity = smem_inst[5];
-            tile_N_granularity = smem_inst[6];
-            num_blocks         = tile_N_end_idx - tile_N_start_idx;
-        }
+    struct alignas(128) scratchpad {
+        alignas(128) unsigned char stages[2 * kStageBytes];
+        alignas(128) bf16 x_smem[kHidden];
     };
 
-    ParsedInstruction inst(smem.instruction);
-    int tid = threadIdx.x;
+    static __device__ __forceinline__ int run(
+            const Step &g, const int *ins, unsigned char *scratch) {
+        using Loader = gemv::CpAsyncTiles<kStageBytes, 2, Config::NUM_THREADS>;
+        auto &sp = *reinterpret_cast<scratchpad *>(scratch);
 
-    if (inst.num_blocks == 0) return;
-
-    // Wait for router softmax+topk (op9) to complete: barriers[layer, 8, 0] == 1
-    {
-        constexpr int wait_row = OPCODE_ROUTER_SOFTMAX_TOPK - 1;  // 8
-        auto t_barriers = g.get_barrier();
-        const int32_t* bar = &t_barriers(inst.layer_idx, wait_row, 0);
-        barrier_wait(bar, 1);
-    }
-    __syncthreads();
-
-    auto t_s_norm = make_tensor(
-        make_smem_ptr(s.activation),
-        make_shape(Int<HiddenDim>{}),
-        LayoutRight{}
-    );
-    auto t_reduce_workspace = make_tensor(
-        make_smem_ptr(s.reduction_workspace),
-        make_shape(Int<NumWarps>{}),
-        LayoutRight{}
-    );
-    if (g.normed_hidden_states_ptr != nullptr) {
-        auto t_g_normed = g.get_normed_hidden_state();
-        for (int idx = tid; idx < HiddenDim; idx += blockDim.x) {
-            t_s_norm(idx) = t_g_normed(idx);
-        }
-    } else {
-        auto t_g_input  = g.get_hidden_state();
-        auto t_g_rms_w  = g.get_mlp_norm_weight()(inst.layer_idx, _);
-        rms_norm<NumWarps>(t_g_input, t_g_rms_w, t_s_norm, g.rms_norm_eps, t_reduce_workspace);
-    }
-    __syncthreads();
-
-    // Look up the actual expert id from expert_indices[expert_idx]
-    int eid = static_cast<int>(g.get_expert_indices()(inst.expert_idx));
-
-    // gate+up weights are fused: [NUM_EXPERTS, 2*MOE_INTERM, HIDDEN]
-    // gate is rows [0, MOE_INTERM), up is rows [MOE_INTERM, 2*MOE_INTERM)
-    const bfloat16_t* gate_up_base = g.get_expert_gate_up_proj(inst.layer_idx, eid);
-    const bfloat16_t* gate_base = gate_up_base;                              // [0, MoeIntermDim)
-    const bfloat16_t* up_base   = gate_up_base + static_cast<long>(MoeIntermDim) * TileK;  // [MoeIntermDim, 2*MoeIntermDim)
-
-    int total_iters = inst.num_blocks * 2;
-
-    // Prologue: prefetch first tile (gate block 0) into stage_0
-    if (total_iters > 0) {
-        int block_idx = inst.tile_N_start_idx;
-        const bfloat16_t* d_ptr = gate_base + static_cast<long>(block_idx) * TileM * TileK;
-        auto t_g_tile = make_tensor(make_gmem_ptr(d_ptr),
-                                    make_shape(Int<TileM>{}, Int<TileK>{}), LayoutRight{});
-        auto t_s_tile = make_tensor(make_smem_ptr(s.weight_stage_0),
-                                    make_shape(Int<TileM>{}, Int<TileK>{}), LayoutRight{});
-        load_tile_async(t_g_tile, t_s_tile);
-        cp_async_fence();
-    }
-
-    for (int i = 0; i < total_iters; ++i) {
-        bool is_up_step    = (i % 2 != 0);   // even=gate, odd=up
-        int  curr_pair_idx = i / 2;
-        int  curr_block_idx = inst.tile_N_start_idx + curr_pair_idx;
-
-        // Prefetch next tile
-        if (i + 1 < total_iters) {
-            int  next_iter      = i + 1;
-            bool next_is_up     = (next_iter % 2 != 0);
-            int  next_pair_idx  = next_iter / 2;
-            int  next_block_idx = inst.tile_N_start_idx + next_pair_idx;
-
-            const bfloat16_t* d_next = next_is_up
-                ? up_base   + static_cast<long>(next_block_idx) * TileM * TileK
-                : gate_base + static_cast<long>(next_block_idx) * TileM * TileK;
-            bfloat16_t* s_next = next_is_up ? s.weight_stage_1 : s.weight_stage_0;
-
-            auto t_g_next = make_tensor(make_gmem_ptr(d_next),
-                                        make_shape(Int<TileM>{}, Int<TileK>{}), LayoutRight{});
-            auto t_s_next = make_tensor(make_smem_ptr(s_next),
-                                        make_shape(Int<TileM>{}, Int<TileK>{}), LayoutRight{});
-            load_tile_async(t_g_next, t_s_next);
-            cp_async_fence();
+        // Slot 1: Parse + bounds validation
+        const int layer = ins[1];
+        const int expert_slot = ins[2];
+        const int start_blk = ins[3];
+        const int end_blk = ins[4];
+        if (unsigned(layer) >= unsigned(kLayers) ||
+            unsigned(expert_slot) >= unsigned(kExpertsPerTok) ||
+            start_blk < 0 || end_blk < start_blk || end_blk > kMoeIntermediateBlocks) {
+            asm volatile("trap;");
         }
 
-        if (i + 1 < total_iters) { cp_async_wait<1>(); } else { cp_async_wait<0>(); }
-        __syncthreads();
+        const int num_tiles = end_blk - start_blk;
 
-        bfloat16_t* s_weight = is_up_step ? s.weight_stage_1 : s.weight_stage_0;
-        float*      s_output = is_up_step ? s.up_output       : s.gate_output;
+        // Slot 2: Wait for Router_SoftmaxTopK, resolve physical expert
+        megakernel::await_count(counter(g, layer, RouterTopk, 0), 1);
 
-        auto t_s_weight = make_tensor(make_smem_ptr(s_weight),
-                                      make_shape(Int<TileM>{}, Int<TileK>{}), LayoutRight{});
-        auto t_s_output_t = make_tensor(make_smem_ptr(s_output), make_shape(Int<TileM>{}), LayoutRight{});
-        compute_gemv_tile<NumWarps, TileM, TileK>(
-            t_s_norm, t_s_weight, t_reduce_workspace, t_s_output_t);
-        __syncthreads();
+        const int expert_id = int(g.expert_indices.raw_ptr[expert_slot]);
+        if (unsigned(expert_id) >= unsigned(kNumExperts)) {
+            asm volatile("trap;");
+        }
+        const int flat_row = layer * kNumExperts + expert_id;
+        const bf16 *gate_base =
+            g.expert_gate_up_proj_weights_flat.ptr(0, flat_row, start_blk * kTile, 0);
+        const bf16 *up_base =
+            g.expert_gate_up_proj_weights_flat.ptr(
+                0, flat_row, kMoeIntermediate + start_blk * kTile, 0);
 
-        // Epilogue: SiLU(gate) * up → routed_silu_buffer[expert_idx, :]
-        if (is_up_step) {
-            if (tid < TileM) {
-                float gate_val = s.gate_output[tid];
-                float up_val   = s.up_output[tid];
-                float silu_gate = gate_val / (1.0f + __expf(-gate_val));
-                float final_val = silu_gate * up_val;
-                int global_idx  = curr_block_idx * TileM + tid;
-                if (global_idx < MoeIntermDim) {
-                    g.get_routed_silu_buffer()(inst.expert_idx, global_idx) = bfloat16_t(final_val);
-                }
+        if (num_tiles > 0) {
+            Loader::load(sp.stages, 0, gate_base, kTile * kHidden);
+            Loader::load(sp.stages, 1, up_base, kTile * kHidden);
+        }
+
+        // Slot 3: Stage normed_hidden_states into SMEM while gate[0]+up[0] stream
+        gemv::load_x_to_smem<kHidden>(sp.x_smem, g.normed_hidden_states.raw_ptr);
+
+        // Slot 4 & 5: Double-buffered gate/up GEMV + SiLU(gate) * up
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        bf16 *out_row = g.routed_silu_buffer.ptr(0, 0, expert_slot, 0);
+
+        for (int tile = 0; tile < num_tiles; ++tile) {
+            Loader::template wait_pending<1>();
+            const bf16 *gate_w = Loader::stage_ptr(sp.stages, 0);
+            const float gate_val =
+                gemv::dot_smem<kHidden>(gate_w + size_t(warp) * kHidden, sp.x_smem);
+            if (tile + 1 < num_tiles) {
+                __syncthreads();
+                Loader::load(sp.stages, 0, gate_base + size_t(tile + 1) * kTile * kHidden,
+                             kTile * kHidden);
+                Loader::template wait_pending<1>();
+            } else {
+                Loader::wait_all();
             }
-            __syncthreads();
-            // Increment global barrier slot 0: counts total tile-blocks done across all experts
-            if (tid == 0) {
-                auto t_barriers = g.get_barrier();
-                barrier_publish(
-                    &t_barriers(inst.layer_idx, OPCODE_ROUTED_UPGATE_SILU - 1, 0), 1
-                );
+
+            const bf16 *up_w = Loader::stage_ptr(sp.stages, 1);
+            const float up_val =
+                gemv::dot_smem<kHidden>(up_w + size_t(warp) * kHidden, sp.x_smem);
+            if (lane == 0) {
+                const float g_bf = __bfloat162float(__float2bfloat16_rn(gate_val));
+                const float u_bf = __bfloat162float(__float2bfloat16_rn(up_val));
+                const float silu = __fdiv_rn(g_bf, 1.0f + expf(-g_bf));
+                out_row[(start_blk + tile) * kTile + warp] =
+                    __float2bfloat16_rn(silu * u_bf);
+            }
+            if (tile + 1 < num_tiles) {
+                __syncthreads();
+                Loader::load(sp.stages, 1, up_base + size_t(tile + 1) * kTile * kHidden,
+                             kTile * kHidden);
             }
         }
-    }
-}
 
-}  // namespace megakernel
+        // Slot 6: Publish completed routed up/gate tiles
+        megakernel::publish_count(counter(g, layer, RoutedUpGate, 0), num_tiles);
+        return 0;
+    }
+};
+
+}  // namespace qwen_moe

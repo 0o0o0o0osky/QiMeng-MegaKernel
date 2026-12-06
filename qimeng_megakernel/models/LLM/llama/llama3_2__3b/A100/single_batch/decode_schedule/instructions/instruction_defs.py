@@ -1,34 +1,31 @@
 from qimeng_megakernel.models.instruction import Instruction
 from dataclasses import dataclass
 
-# Granularity constants: single source of truth for instruction_defs and scheduler arithmetic.
+# Granularity constants shared by instruction_defs and scheduler arithmetic.
 TILE_M_GRANULARITY = 1
 TILE_N_GRANULARITY = 16
+
+# Each UpGate bucket feeds a 2048-column DownProj split. The four splits
+# share the same output ranges and publish one completion per committed tile.
 SPLIT_K_GRANULARITY = 2048
-NUM_DOWNPROJ_SPLIT_K = 8192 // SPLIT_K_GRANULARITY
-DOWNPROJ_BARRIER_COUNT = (3072 // TILE_N_GRANULARITY) * NUM_DOWNPROJ_SPLIT_K
+NUM_DOWNPROJ_SPLIT_K = 4
+UPGATE_BLOCKS_PER_SIGNAL_BUCKET = (SPLIT_K_GRANULARITY // TILE_N_GRANULARITY,) * NUM_DOWNPROJ_SPLIT_K
+DOWNPROJ_BARRIER_COUNT = 3072 // TILE_N_GRANULARITY
 
-# UpGate publishes exactly the slice consumed by one DownProj split-K
-# instruction.  The slot is the split-K index; the count is the number of
-# 16-element UpGate output blocks in that slice.
-assert SPLIT_K_GRANULARITY % TILE_N_GRANULARITY == 0
-UPGATE_BLOCKS_PER_SIGNAL_BUCKET = (
-    SPLIT_K_GRANULARITY // TILE_N_GRANULARITY
-)
-assert NUM_DOWNPROJ_SPLIT_K == 4
-assert DOWNPROJ_BARRIER_COUNT == 768
-
+# Opcode-to-barrier-row mapping matching decode_kernel/instruction_list.cuh::BARRIER_ROW. Only the
+# seven opcodes in this instruction layout may be mapped; keeping the bounds here
+# prevents an invalid opcode from silently indexing an unrelated barrier row.
 FIRST_OPCODE = 1
 LAST_OPCODE = 7
 
 
 def BARRIER_ROW(opcode: int) -> int:
-    """Map a non-padding opcode to its zero-based barrier row."""
     if type(opcode) is not int:
         raise TypeError(f"opcode must be int, got {type(opcode).__name__}")
     if not FIRST_OPCODE <= opcode <= LAST_OPCODE:
         raise ValueError(
-            f"opcode must be in [{FIRST_OPCODE}, {LAST_OPCODE}], got {opcode}"
+            f"opcode {opcode} is outside the opcode range "
+            f"[{FIRST_OPCODE}, {LAST_OPCODE}]"
         )
     return opcode - FIRST_OPCODE
 
@@ -57,7 +54,7 @@ class RMS_QKVProj_GEMV_RoPE(Instruction):
 @dataclass
 class DecodeAttentionSplitKV(Instruction):
     """
-    decode attention, use split-kv strategy
+    SplitKV attention for the query heads sharing one KV head.
     """
     layer_idx: int
     kv_head_idx: int
@@ -90,6 +87,7 @@ class DecodeAttentionReduction(Instruction):
     def prev_opcode(cls) -> tuple[int, ...]:
         return (DecodeAttentionSplitKV.opcode(),)
 
+
 @dataclass
 class OProj_GEMV_Residual(Instruction):
     """
@@ -111,12 +109,12 @@ class OProj_GEMV_Residual(Instruction):
     def prev_opcode(cls) -> tuple[int, ...]:
         return (DecodeAttentionReduction.opcode(),)
 
+
 @dataclass
 class RMS_UpGateProj_GEMV_SiLU(Instruction):
     """
     rmsnorm + up gate proj gemv + silu
     """
-
     layer_idx: int
     tile_M_idx: int
     tile_N_block_idxs: list[int]
@@ -134,18 +132,13 @@ class RMS_UpGateProj_GEMV_SiLU(Instruction):
 
 @dataclass
 class DownProj_GEMV_Residual(Instruction):
-    """
-    DownProj split-K GEMV with an in-place BF16 residual update.
-
-    Split ``b`` consumes only UpGate signal bucket ``b``.  The scheduler,
-    Python VM, and CUDA kernel must therefore use ``split_K_idx`` as the
-    barrier slot and ``UPGATE_BLOCKS_PER_SIGNAL_BUCKET`` as its expected count.
-    """
+    """FP32 DownProj partial for an output span shared by four K buckets."""
     layer_idx: int
     tile_M_idx: int
     tile_N_start_idx: int
     tile_N_end_idx: int
     split_K_idx: int
+    reduction_group_idx: int
     tile_M_granularity: int = TILE_M_GRANULARITY
     tile_N_granularity: int = TILE_N_GRANULARITY
     split_K_granularity: int = SPLIT_K_GRANULARITY
