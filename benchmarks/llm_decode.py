@@ -1,17 +1,14 @@
-"""Run the shared fixed-length MK quality/performance matrix.
+"""Benchmark LLM MegaKernel decode throughput and output quality across batch sizes and lengths.
 
-The paper-comparable default is the raw ``Write a long story.`` prompt.  Chat
-formatting is an explicit, model-neutral option.  Exact token replay and repetition
-are diagnostics: unordered fast kernels and the reference model itself may diverge or
-repeat.  The common local quality gate is intentionally weak: the requested length
-must be complete and the decoded text must not be gibberish.  Repetition is reported,
-but it does not trigger an external-framework attribution requirement or fail this
-local gate.
+Defaults to raw completion with the ``Write a long story.`` prompt; pass ``--chat``
+to apply the tokenizer chat template. Records throughput metrics, exact greedy-rerun
+determinism, gibberish checks, and repetition diagnostics.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import time
 from pathlib import Path
 from statistics import fmean
@@ -23,10 +20,39 @@ from transformers import AutoTokenizer
 from qimeng_megakernel.models.LLM.decode import decode as llm_decode
 from qimeng_megakernel.models.LLM.inference import InferenceConfig
 from qimeng_megakernel.models.LLM.prefill import run_prefill_fused
-from qimeng_megakernel.verifier.common.generation import (
-    has_gibberish,
-    repetition_period,
-)
+
+
+_REPETITION_MIN_PERIOD = 6
+_REPETITION_MAX_PERIOD = 4096
+_REPETITION_MIN_LEN = 24
+
+
+def has_gibberish(text: str) -> bool:
+    """Return whether decoded text is empty, malformed, or control-byte heavy."""
+    if not text.strip() or "\ufffd" in text:
+        return True
+    bad = sum(1 for char in text if ord(char) < 32 and char not in "\n\r\t")
+    return bad / max(len(text), 1) > 0.1
+
+
+def repetition_period(text: str) -> int | None:
+    """Return the smallest period repeated at least three times consecutively."""
+    compact = re.sub(r"\s+", " ", text.strip())
+    if len(compact) < _REPETITION_MIN_LEN:
+        return None
+    data = compact.encode("utf-8", "surrogatepass")
+    length = len(data)
+    max_period = min(_REPETITION_MAX_PERIOD, length // 3)
+    if max_period < _REPETITION_MIN_PERIOD:
+        return None
+    whole = int.from_bytes(data, "big")
+    for width in range(_REPETITION_MIN_PERIOD, max_period + 1):
+        head = whole >> (8 * width)
+        tail = whole & ((1 << (8 * (length - width))) - 1)
+        xor = (head ^ tail).to_bytes(length - width, "big")
+        if b"\x00" * (2 * width) in xor:
+            return width
+    return None
 
 
 def _parse_args() -> argparse.Namespace:
@@ -37,8 +63,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--output-lengths", default="128,256,512,1024")
     parser.add_argument("--out", default=None)
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--hardware", default="H100")
-    parser.add_argument("--torch-dtype", default="bfloat16")
+    parser.add_argument("--hardware", choices=("auto", "A100", "H100"), default="auto")
     parser.add_argument("--warmup-iters", type=int, default=5)
     parser.add_argument("--bench-iters", type=int, default=10)
     parser.add_argument(
@@ -90,7 +115,7 @@ def _run_once(
     config = InferenceConfig(
         model=args.model_path,
         device=args.device,
-        torch_dtype=args.torch_dtype,
+        torch_dtype="bfloat16",
         max_input_len=None,
         add_special_tokens=add_special_tokens,
     )
@@ -114,6 +139,7 @@ def _run_once(
             hardware=args.hardware,
             decode_time=True,
             ignore_eos=not args.respect_eos,
+            greedy_fast=not args.respect_eos,
         ),
     )
     elapsed_wall_s = time.perf_counter() - wall_t0
@@ -122,6 +148,10 @@ def _run_once(
     timing = cast(dict[str, Any], decode_out.get("timing") or {})
     decode_wall_s = float(timing.get("decode_wall_s", elapsed_wall_s))
     decode_gpu_s = float(timing.get("decode_gpu_s", 0.0))
+    timed_decode_tokens = int(
+        timing.get("decode_window_new_tokens", max(0, total_tokens - batch_size))
+    )
+    mk_steps = int(timing.get("kernel_steps", 0))
     result: dict[str, Any] = {
         "backend": "mk",
         "batch_size": batch_size,
@@ -129,6 +159,8 @@ def _run_once(
         "decode_time_s": decode_wall_s,
         "decode_gpu_s": decode_gpu_s,
         "effective_new_tokens": total_tokens,
+        "timed_decode_tokens": timed_decode_tokens,
+        "mk_steps": mk_steps,
         "tok_s": float(timing.get("effective_tok_s_wall", (total_tokens / decode_wall_s) if decode_wall_s > 0 else 0.0)),
         "tok_s_gpu": float(timing.get("effective_tok_s_gpu", (total_tokens / decode_gpu_s) if decode_gpu_s > 0 else 0.0)),
         "kernel_tok_s": float(timing.get("kernel_tok_s", 0.0)),
@@ -165,8 +197,27 @@ def _run_once(
     return result
 
 
+def _resolve_hardware(value: str, device: str) -> str:
+    if value != "auto":
+        return value
+    if not torch.cuda.is_available():
+        return "A100"
+    cap = torch.cuda.get_device_capability(device)
+    if cap == (9, 0):
+        return "H100"
+    if cap == (8, 0):
+        return "A100"
+    name = torch.cuda.get_device_name(device).upper()
+    if "H100" in name or "H800" in name:
+        return "H100"
+    if "A100" in name or "A800" in name:
+        return "A100"
+    raise SystemExit(f"unsupported GPU for --hardware auto: {name} (compute {cap[0]}.{cap[1]})")
+
+
 def main() -> int:
     args = _parse_args()
+    args.hardware = _resolve_hardware(args.hardware, args.device)
     if args.warmup_iters < 0:
         raise ValueError("--warmup-iters must be >= 0")
     if args.bench_iters < 1:
@@ -224,10 +275,14 @@ def main() -> int:
             greedy_rerun_match = all(
                 token_rows == token_samples[0] for token_rows in token_samples[1:]
             )
-            length_complete = all(
-                cast(list[int], sample["per_row_new_tokens"])
-                == [output_len] * batch_size
-                for sample in samples
+            length_complete = (
+                True
+                if args.respect_eos
+                else all(
+                    cast(list[int], sample["per_row_new_tokens"])
+                    == [output_len] * batch_size
+                    for sample in samples
+                )
             )
             captured_quality = cast(list[dict[str, Any]], captured["quality"])
             all_quality = [
@@ -269,7 +324,7 @@ def main() -> int:
                     "has_gibberish": has_any_gibberish,
                     "has_repetition": has_any_repetition,
                     "repetition_is_diagnostic": True,
-                    "pass": length_complete and not has_any_gibberish,
+                    "pass": length_complete and greedy_rerun_match and not has_any_gibberish,
                 },
                 "samples": timing_samples,
             }
@@ -289,7 +344,7 @@ def main() -> int:
         "eos_policy": "respect_eos" if args.respect_eos else "forced_continuation",
         "decode_strategy": "greedy",
         "hardware": args.hardware,
-        "torch_dtype": args.torch_dtype,
+        "torch_dtype": "bfloat16",
         "batch_sizes": batch_sizes,
         "output_lengths": output_lengths,
         "warmup_iters": args.warmup_iters,

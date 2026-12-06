@@ -22,7 +22,6 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--route", choices=("hf", "fused", "python_vm", "mk"), default="mk")
     parser.add_argument("--hardware", choices=("auto", "A100", "H100"), default="auto")
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--dtype", choices=("auto", "float16", "bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--prompt", default="Write a long story.")
     parser.add_argument("--prompts-file", type=Path)
     parser.add_argument("--batch-size", type=int, default=1)
@@ -50,12 +49,17 @@ def _hardware(value: str, device: str) -> str:
         return value
     if not torch.cuda.is_available():
         return "A100"
-    name = torch.cuda.get_device_name(device).upper()
-    if "H100" in name:
+    cap = torch.cuda.get_device_capability(device)
+    if cap == (9, 0):
         return "H100"
-    if "A100" in name:
+    if cap == (8, 0):
         return "A100"
-    raise SystemExit(f"unsupported GPU for --hardware auto: {name}")
+    name = torch.cuda.get_device_name(device).upper()
+    if "H100" in name or "H800" in name:
+        return "H100"
+    if "A100" in name or "A800" in name:
+        return "A100"
+    raise SystemExit(f"unsupported GPU for --hardware auto: {name} (compute {cap[0]}.{cap[1]})")
 
 
 def _user_prompts(args: argparse.Namespace) -> list[str]:
@@ -112,7 +116,7 @@ def main() -> None:
         InferenceConfig(
             model=args.model,
             device=args.device,
-            torch_dtype=args.dtype,
+            torch_dtype="bfloat16",
             add_special_tokens=add_special_tokens,
         ),
         prompts,

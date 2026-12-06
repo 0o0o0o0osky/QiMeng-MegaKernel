@@ -67,7 +67,13 @@ def main() -> None:
     parser.add_argument("--checkpoint", default=os.environ.get("PI0_CKPT"))
     parser.add_argument("--observation", default=os.environ.get("PI0_LIBERO_HDF5"))
     parser.add_argument("--views", type=int, choices=(1, 2, 3), default=2)
-    parser.add_argument("--chunk", type=int, choices=(20, 50), default=50)
+    parser.add_argument(
+        "--chunk",
+        type=int,
+        choices=(10, 20, 50),
+        default=50,
+        help="Action chunk size (10, 20, or 50).",
+    )
     parser.add_argument("--noise-seed", type=int, default=0)
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
