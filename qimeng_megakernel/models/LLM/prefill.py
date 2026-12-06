@@ -83,7 +83,7 @@ def run_prefill(
     loaded_model: Any = None,
     tokenizer: Any = None,
 ) -> PrefillOutput:
-    """Run prefill (HF forward). Optionally pass loaded_model and tokenizer to avoid loading twice (saves memory on Orin)."""
+    """Run prefill (HF forward). Optionally pass loaded_model and tokenizer to avoid loading twice."""
     torch.cuda.set_device(config.device)
 
     if tokenizer is None:

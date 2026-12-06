@@ -1,23 +1,8 @@
-"""Qwen2 MoE weights from HF model; same layout for prefill and decode (attention + MoE).
+"""Extract Qwen2 MoE weights from an HF model in the shared prefill/decode layout.
 
-Memory discipline (L1, 2026-07-29)
----------------------------------
-The routed-expert stacks are huge for Qwen1.5-MoE-A2.7B:
-  expert_gate_up_proj_weights [24, 60, 2816, 2048] bf16 = 15.5 GiB
-  expert_down_proj_weights    [24, 60, 2048, 1408] bf16 =  7.7 GiB
-The previous implementation built them with a two-level ``torch.stack`` (per-layer
-stack of 60 experts, then a final stack of 24 layers).  Both levels keep the whole
-intermediate list alive while the destination is being allocated, so the final stack
-momentarily needed 2x the routed-expert bytes *on top of* the still-live HF model
-(~26.7 GiB) -> measured peak 68.36 GiB on an 80 GB H100, and OOM once anything else
-(KV cache, a second test parametrisation) shared the device.
-
-Every stacked tensor is now pre-allocated once with ``torch.empty`` and filled by
-streaming ``copy_`` per layer / per expert, so the peak equals the steady-state
-footprint.  Measured peak after the change: 52.24 GiB (-16.12 GiB).
-
-The returned dict keys, shapes, dtypes and values are bit-identical to the previous
-implementation -- this file is shared by the A100 and H100 ports.
+Stacked tensors (including the large routed-expert stacks for Qwen1.5-MoE-A2.7B) are
+pre-allocated with ``torch.empty`` and filled via per-layer/per-expert ``copy_`` to
+avoid peak-memory duplication during stacking. Shared by the A100 and H100 paths.
 """
 
 from __future__ import annotations
@@ -170,19 +155,14 @@ def _qwen_moe_weights_from_hf(
 ) -> dict[str, torch.Tensor]:
     """Build weight dict from HF Qwen2MoeForCausalLM (attention + MoE).
 
-    This dict is the single source of truth for both prefill and decode: same tensor
-    shapes, dtypes, and key names. Prefill (fused_prefill._build_globs_for_prefill_*)
-    and decode (Globals in decode_schedule) both consume this layout unchanged.
-    Llama-style attention layout; MoE: shared expert + router + expert_gate_up/down.
-
-    All per-layer stacks are pre-allocated and filled by streaming ``copy_`` so no
-    temporary duplicate of the multi-GiB routed-expert tensors is ever materialised
-    (see module docstring).
+    Prefill and decode share the same tensor shapes, dtypes, and key names
+    (Llama-style attention layout plus shared expert, router, and routed experts).
+    Per-layer stacks are pre-allocated and populated via ``copy_`` to avoid
+    temporary memory duplication.
 
     release_hf_experts: opt-in. When True, each HF routed-expert parameter's storage is
-        freed right after it has been copied out (~23 GiB reclaimed for this model).
-        The HF model is then unusable for routed-expert forward passes, so callers that
-        keep it as a numerical baseline (all current verifier tests) must leave it False.
+        freed immediately after copying (~23 GiB reclaimed). Leave False if the HF model
+        will still be used for forward passes.
     """
     if not hasattr(model, "model") or not hasattr(model.model, "layers"):
         raise ValueError("HF model does not expose expected Qwen2Moe layers.")

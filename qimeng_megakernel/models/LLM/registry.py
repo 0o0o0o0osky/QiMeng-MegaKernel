@@ -30,19 +30,21 @@ Summary: model string (HF id or local path) -> model_key -> (family, model_key) 
 
 How to use a local model
 ------------------------
-1. Put your model dir somewhere (e.g. /data/models/llama3.2_1b with config.json and
+1. Put your model dir somewhere (e.g. /path/to/llama3.2_1b with config.json and
    safetensors inside).
-2. Create qimeng_megakernel/models/LLM/registry.local.json (copy from
-   registry.local.json.example). Add one entry: your local path -> model_key.
+2. If the directory name already matches a registered model key or HF id suffix,
+   the registry resolves it automatically. For custom directory names, create
+   qimeng_megakernel/models/LLM/registry.local.json (copy from
+   registry.local.json.example) and add one entry: your local path -> model_key.
    Example:
      {
-       "/data/models/llama3.2_1b": "llama-3.2-1b",
-       "/data/models/llama3.2_3b": "llama-3.2-3b"
+       "/path/to/llama3.2_1b": "llama-3.2-1b",
+       "/path/to/llama3.2_3b": "llama-3.2-3b"
      }
    The model_key must exist in registry.json (e.g. "llama-3.2-1b").
 3. Run with that path:
-   - By arg:  python -m examples.llm --model /data/models/llama3.2_1b --route fused
-   - By env:  LLM_MODEL=/data/models/llama3.2_1b python -m examples.llm --route mk
+   - By arg:  python -m examples.llm --model /path/to/llama3.2_1b --route fused
+   - By env:  LLM_MODEL=/path/to/llama3.2_1b python -m examples.llm --route mk
    Do not commit registry.local.json (it is gitignored).
 
 - Committed registry (registry.json): HF model ids and preprocess implementations only.
@@ -92,6 +94,7 @@ class LLMDecodeSchedule:
     call_mk: Any | None
     config: Any | None
     globs_cls: Any | None
+    call_mk_greedy: Any | None = None
 
 
 def _load_registry() -> dict[str, Any]:
@@ -195,11 +198,13 @@ def model_module_name(model_key: str) -> str:
 
 
 def _supports_multibatch(impl: LLMImplementation) -> bool:
-    return (
-        impl.family == "llama"
-        and impl.model_key == "llama-3.2-1b"
-        and impl.hardware in {"A100", "H100"}
-    )
+    return impl.hardware in {"A100", "H100"} and impl.model_key in {
+        "llama-3.2-1b",
+        "llama-3.2-3b",
+        "qwen3-0.6b",
+        "qwen2.5-3b",
+        "qwen1.5-moe-a2.7b",
+    }
 
 
 def decode_schedule_package_name(
@@ -242,13 +247,16 @@ def import_decode_schedule(
 ) -> LLMDecodeSchedule:
     package_name = decode_schedule_package_name(model_name, hardware, batch_size)
     package = importlib.import_module(package_name)
-    get_mk = call_mk = None
+    get_mk = call_mk = call_mk_greedy = None
     try:
         mk_kernel = importlib.import_module(f"{package_name}.mk_kernel")
         get_mk = getattr(mk_kernel, "get_mk", None)
         call_mk = getattr(mk_kernel, "call_mk", None)
+        call_mk_greedy = getattr(mk_kernel, "call_mk_greedy", None)
     except ImportError:
         pass
+    if call_mk_greedy is None:
+        call_mk_greedy = getattr(package, "call_mk_greedy", None)
     return LLMDecodeSchedule(
         package_name=package_name,
         package=package,
@@ -259,6 +267,7 @@ def import_decode_schedule(
         call_mk=call_mk,
         config=_decode_config(package),
         globs_cls=getattr(package, "Globals", None),
+        call_mk_greedy=call_mk_greedy,
     )
 
 

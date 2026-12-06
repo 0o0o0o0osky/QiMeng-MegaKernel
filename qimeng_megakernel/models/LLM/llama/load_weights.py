@@ -10,6 +10,7 @@ weights from this module are compatible with H100 when building globs from disk.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -40,12 +41,42 @@ def _compute_rope_cos_sin(
     max_position_embeddings: int,
     device: torch.device,
     dtype: torch.dtype = torch.float32,
+    rope_scaling: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return standard-layout RoPE tables matching the official framework reference."""
     dim = head_dim
     inv_freq = 1.0 / (
         rope_theta ** (torch.arange(0, dim, 2, dtype=torch.int64, device=device).float() / dim)
     )
+    if isinstance(rope_scaling, dict):
+        rope_type = rope_scaling.get("rope_type") or rope_scaling.get("type")
+        if rope_type == "llama3":
+            factor = float(rope_scaling["factor"])
+            low_freq_factor = float(rope_scaling["low_freq_factor"])
+            high_freq_factor = float(rope_scaling["high_freq_factor"])
+            old_context_len = float(rope_scaling["original_max_position_embeddings"])
+            low_freq_wavelen = old_context_len / low_freq_factor
+            high_freq_wavelen = old_context_len / high_freq_factor
+            wavelen = 2.0 * math.pi / inv_freq
+            inv_freq_llama = torch.where(
+                wavelen > low_freq_wavelen, inv_freq / factor, inv_freq
+            )
+            if high_freq_factor != low_freq_factor:
+                smooth_factor = (old_context_len / wavelen - low_freq_factor) / (
+                    high_freq_factor - low_freq_factor
+                )
+                smoothed_inv_freq = (
+                    (1.0 - smooth_factor) * inv_freq_llama / factor
+                    + smooth_factor * inv_freq_llama
+                )
+                is_medium_freq = ~(wavelen < high_freq_wavelen) & ~(
+                    wavelen > low_freq_wavelen
+                )
+                inv_freq = torch.where(
+                    is_medium_freq, smoothed_inv_freq, inv_freq_llama
+                )
+            else:
+                inv_freq = inv_freq_llama
     position_ids = torch.arange(max_position_embeddings, device=device, dtype=torch.float32)
     freqs = torch.outer(position_ids, inv_freq)
     emb = torch.cat([freqs, freqs], dim=-1)
@@ -69,6 +100,7 @@ def compute_rope_cos_sin_interleaved(
         max_position_embeddings=max_pos,
         device=device,
         dtype=dtype,
+        rope_scaling=config.get("rope_scaling"),
     )
     rope_cos, rope_sin = _interleave_rope_cos_sin(cos, sin, head_dim)
     return rope_cos.contiguous(), rope_sin.contiguous()

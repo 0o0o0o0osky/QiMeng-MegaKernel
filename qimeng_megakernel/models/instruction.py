@@ -40,7 +40,7 @@ def run_pyvm_sequence(
     instructions: list[Instruction],
     handler_map: dict[type[Instruction], Callable[[Any, Instruction], None]],
 ) -> None:
-    """Run a sequence of instructions with the given handler map (VM executor). Used by decode, not verifier-only."""
+    """Execute a sequence of instructions using the given handler map."""
     for ins in instructions:
         handler = handler_map.get(type(ins))
         if handler is None:

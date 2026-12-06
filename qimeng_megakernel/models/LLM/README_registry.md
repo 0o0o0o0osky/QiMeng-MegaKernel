@@ -5,15 +5,17 @@
 
 ## Using a local model
 
+If your local directory name already matches a registered `model_key` or Hugging Face model name in `registry.json`, it is resolved automatically. For custom local directory names:
+
 1. Copy `registry.local.json.example` to `registry.local.json` in this directory.
-2. Add one line: your local path → model_key (the key must exist in `registry.json`, e.g. `llama-3.2-1b`):
+2. Add one line: your local path → `model_key` (the key must exist in `registry.json`, e.g. `llama-3.2-1b`):
 
    ```json
    {
-     "/your/path/to/llama3.2_1b": "llama-3.2-1b"
+     "/path/to/my-llama-1b": "llama-3.2-1b"
    }
    ```
 
-3. Run with that path: `--model /your/path/to/llama3.2_1b` or `LLM_MODEL=/your/path/to/llama3.2_1b`.
+3. Run with that path: `--model /path/to/my-llama-1b` or `LLM_MODEL=/path/to/my-llama-1b`.
 
-If you run with a local path and have not added it to `registry.local.json`, the error message will tell you to do this.
+If you run with an unrecognized local path and have not added it to `registry.local.json`, the error message will prompt you to register it.

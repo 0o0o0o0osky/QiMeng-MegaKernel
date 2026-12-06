@@ -1,8 +1,7 @@
 """Shared Llama decode preprocessing helpers and hardware-specific dispatch.
 
 ``preprocess_decode(..., hardware=...)`` selects the implementation for the
-requested model and hardware. Shared helpers remain here for the A100 and H100
-production routes and their verifiers.
+requested model and hardware, while shared layout helpers serve both A100 and H100.
 """
 from __future__ import annotations
 
