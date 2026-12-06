@@ -37,8 +37,8 @@ def _rope(positions: torch.Tensor) -> torch.Tensor:
 def build_decode_schedule(pack: Pi0A100TensorPack) -> DecodeSchedule:
     if pack.flow_steps != 10:
         raise ValueError("the Pi0 native action expert is fixed to ten flow steps")
-    instructions = scheduler.schedule_ae_flow(pack.ae_layout)
-    queues, _ = scheduler.pack_instructions(instructions)
+    instructions = scheduler.schedule_ae_flow(pack.ae_layout, sm_count=C.sm_count)
+    queues, _ = scheduler.pack_instructions(instructions, sm_count=C.sm_count)
     device = pack.ae.tensors["x"].device
     return DecodeSchedule(
         torch.tensor(queues, dtype=torch.int32, device=device).unsqueeze(0).contiguous()

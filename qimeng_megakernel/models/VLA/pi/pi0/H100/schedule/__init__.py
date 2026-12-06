@@ -7,7 +7,8 @@ autoregressive decode model. Layout still mirrors
   fused/           torch full-op references (check fusion correctness)
   instructions/    instruction_defs + scheduler + python_vm (tiled handlers)
 
-Kernels remain in sibling ``../kernel/`` (mk_siglip_view1/2/3, mk_gemma, mk_ae).
+The whole-model persistent kernel lives in sibling ``../kernel/``
+(``qimeng_pi0_h100_kernel``, compiled via ``instructions/unified_compiler.py``).
 """
 from __future__ import annotations
 

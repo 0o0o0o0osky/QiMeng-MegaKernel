@@ -5,7 +5,7 @@ A100-only pads and SM count live here so fused, PyVM, and tests stay in lockstep
 ``kernel/common/pi0_config.cuh``.
 
 Views (1/2/3) and action chunks are first-class: use the helpers below instead
-of hard-coding 788 / 64. The verifier covers chunks 20 and 50.
+of hard-coding 788 / 64. The verifier covers chunks 10, 20, and 50.
 """
 from __future__ import annotations
 
@@ -47,21 +47,21 @@ class Pi0A100Config:
     rms_eps = DEFAULT_CONFIG.rms_eps
     ln_eps = DEFAULT_CONFIG.ln_eps
 
-    # --- A100/A800 hardware and physical ABI pads (must match pi0_config.cuh) ---
+    # --- A100/A800 hardware and physical ABI pads (must match kernel_config.cuh) ---
     sm_count = 108
-    # Queue counts also define launch grids and must match pi0_config.cuh.
+    # Queue counts retained for PyVM scheduler helpers.
     siglip_queues = 216
     gemma_queues = 216
     ae_queues = 216
-    # Gemma pads to its 64-row tile.
-    tile_m = 64
+    # SM80 persistent kernel uses 128-row macro-tiles (symmetric with H100).
+    tile_m = 128
     tile_n = 128
     instruction_width = 32
     barrier_slots = 64
 
-    # Gemma encoder: 3-view default seq = 3*256 + 20 = 788, pad to 832
+    # Gemma encoder: 3-view default seq = 3*256 + 20 = 788, pad to 896
     encoder_seq = 788
-    encoder_seq_pad = 832
+    encoder_seq_pad = 896
     encoder_qkv_out = 2560  # 8*256 + 1*256 + 1*256
     gemma_barrier_rows = 11
     gemma_kv_splits = 2
@@ -80,13 +80,13 @@ class Pi0A100Config:
     ae_barrier_rows = 15
     ae_kv_block = 64
 
-    # The public Pi0 checkpoint emits 50 actions; verifiers also cover 20.
+    # The public Pi0 checkpoint emits 50 actions; verifiers also cover 10 and 20.
     production_chunk = 50
     max_chunk_size = 50
 
     # Config matrix axes used by multilayer verifiers
     VIEWS_CHOICES = (1, 2, 3)
-    INFERENCE_CHUNK_CHOICES = (20, 50)
+    INFERENCE_CHUNK_CHOICES = (10, 20, 50)
     CHUNK_CHOICES = INFERENCE_CHUNK_CHOICES
 
     @classmethod

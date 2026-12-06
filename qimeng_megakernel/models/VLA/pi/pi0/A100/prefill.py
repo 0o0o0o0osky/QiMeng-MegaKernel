@@ -18,8 +18,7 @@ class PrefillSchedules:
 
 
 def _pack(instructions: list[object], device: torch.device) -> torch.Tensor:
-    # Width follows the schedule's queue count and therefore the launch grid.
-    queues, _ = scheduler.pack_instructions(instructions)
+    queues, _ = scheduler.pack_instructions(instructions, sm_count=C.sm_count)
     return torch.tensor(queues, dtype=torch.int32, device=device).unsqueeze(0).contiguous()
 
 
@@ -28,11 +27,15 @@ def build_prefill_schedules(pack: Pi0A100TensorPack) -> PrefillSchedules:
     seq = C.encoder_seq_for(pack.num_views, pack.prompt_len)
     return PrefillSchedules(
         siglip=_pack(
-            scheduler.schedule_siglip_runtime(num_views=pack.num_views),
+            scheduler.schedule_siglip_runtime(
+                num_views=pack.num_views, sm_count=C.sm_count
+            ),
             device,
         ),
         gemma=_pack(
-            scheduler.schedule_gemma_encoder(seq, C.encoder_layers, kv_only_last=True),
+            scheduler.schedule_gemma_encoder(
+                seq, C.encoder_layers, kv_only_last=True, sm_count=C.sm_count
+            ),
             device,
         ),
     )

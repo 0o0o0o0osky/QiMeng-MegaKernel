@@ -1,59 +1,59 @@
-# Pi0 A100/A800 production kernels.
+# Pi0 A100 Whole-Model Persistent MegaKernel (SM80)
+#
+# Usage:
+#   make QIMENG_PYTHON=<python>
+#   make build-watchdog   # enables debug barrier timeout traps (-UNDEBUG)
 
-CUDA_HOME ?= /usr/local/cuda
-NVCC := $(CUDA_HOME)/bin/nvcc
-CXX ?= g++
+ifdef CUDA_HOME
+NVCC ?= $(CUDA_HOME)/bin/nvcc
+else
+NVCC ?= nvcc
+endif
 PYTHON ?= python3
+QIMENG_PYTHON ?= $(PYTHON)
+MK_INCLUDE_DIR ?= $(shell $(QIMENG_PYTHON) -c "import pathlib; p=pathlib.Path('.').resolve(); h=[d/'include' for d in (p,*p.parents) if (d/'include'/'megakernel'/'common'/'barrier.cuh').is_file()]; print(h[0] if h else pathlib.Path(__import__('qimeng_megakernel').__file__).resolve().parent/'include')")
+GPU ?= A100
 
-QIMENG_ROOT ?= ../../../../../..
-CUTLASS_ROOT ?= $(QIMENG_ROOT)/third_party/cutlass
-
-ifeq ($(wildcard $(CUTLASS_ROOT)/include/cute/tensor.hpp),)
-  $(error CUTLASS/CuTe not found at $(CUTLASS_ROOT))
+ifeq ($(GPU),A100)
+  GPU_FLAGS := -gencode=arch=compute_80,code=sm_80
+else
+  $(error Unsupported GPU=$(GPU); expected A100)
 endif
 
-PYTHON_INCLUDE := $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_path("include"))')
-TORCH_ROOT := $(shell $(PYTHON) -c 'import torch, pathlib; print(pathlib.Path(torch.__file__).resolve().parent)')
-TORCH_ABI := $(shell $(PYTHON) -c 'import torch; print(int(torch._C._GLIBCXX_USE_CXX11_ABI))')
-EXT_SUFFIX := $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+MK_MODULE_NAME ?= qimeng_pi0_a100_kernel
+EXT_SUFFIX := $(shell $(QIMENG_PYTHON) -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
+TARGET := $(MK_MODULE_NAME)$(EXT_SUFFIX)
+SRC := mk.cu
 
-COMMON := -std=c++17 -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_ABI)
-INCLUDES := -I$(CUTLASS_ROOT)/include -I$(CUDA_HOME)/include -I$(PYTHON_INCLUDE) \
-            -I$(TORCH_ROOT)/include -I$(TORCH_ROOT)/include/torch/csrc/api/include -I.
-NVCCFLAGS := $(COMMON) -O3 -DNDEBUG --use_fast_math --expt-extended-lambda \
-             --expt-relaxed-constexpr --generate-code=arch=compute_80,code=sm_80 \
-             -Xcompiler=-fPIC -Xptxas=--verbose -Xptxas=--warn-on-spills -lineinfo \
-             $(INCLUDES)
-NVCCFLAGS_EXTRA ?=
-NVCCFLAGS += $(NVCCFLAGS_EXTRA)
-CXXFLAGS := $(COMMON) -O3 -DNDEBUG -fPIC $(INCLUDES)
-LDFLAGS := -shared -L$(TORCH_ROOT)/lib -Wl,-rpath,$(TORCH_ROOT)/lib \
-           -ltorch -ltorch_cpu -ltorch_python -lc10 -lc10_cuda \
-           -L$(CUDA_HOME)/lib64 -lcudart
+PY_INC := $(shell $(QIMENG_PYTHON) -c "import sysconfig; print('-I' + sysconfig.get_path('include'))")
+PYBIND_INC := $(shell $(QIMENG_PYTHON) -c "import pybind11; print('-I' + pybind11.get_include())" 2>/dev/null || true)
+TORCH_INC := $(shell $(QIMENG_PYTHON) -c "import torch.utils.cpp_extension as e; print(' '.join('-I' + p for p in e.include_paths()))")
+TORCH_LIB := $(shell $(QIMENG_PYTHON) -c "import torch.utils.cpp_extension as e; print(' '.join('-L' + p for p in e.library_paths()))")
+TORCH_RPATH := $(shell $(QIMENG_PYTHON) -c "import torch.utils.cpp_extension as e; print(' '.join('-Xlinker=-rpath,' + p for p in e.library_paths()))")
+TORCH_ABI := $(shell $(QIMENG_PYTHON) -c "import torch; print(int(torch._C._GLIBCXX_USE_CXX11_ABI))")
+PY_LDFLAGS := $(shell $(QIMENG_PYTHON) -c "import sysconfig; print('-L' + (sysconfig.get_config_var('LIBDIR') or '') + ' ' + (sysconfig.get_config_var('LIBS') or ''))")
 
-SIGLIP_MODULE := qimeng_pi0_a100_siglip_s3_kernel
-GEMMA_MODULE := qimeng_pi0_a100_gemma_s3_kernel
-AE_MODULE := qimeng_pi0_a100_ae_s3_kernel
-TARGETS := $(SIGLIP_MODULE)$(EXT_SUFFIX) $(GEMMA_MODULE)$(EXT_SUFFIX) \
-           $(AE_MODULE)$(EXT_SUFFIX)
-COMMON_HEADERS := $(wildcard common/*.cuh)
+NVCCFLAGS := -O3 -std=c++20 $(GPU_FLAGS) -DNDEBUG \
+    --use_fast_math --expt-extended-lambda --expt-relaxed-constexpr \
+    -Xcompiler=-fPIC -Xcompiler=-Wno-psabi -Xcompiler=-fno-strict-aliasing \
+    -Xptxas=--verbose -Xptxas=--warn-on-spills -Xptxas=-O3 \
+    -lineinfo -shared \
+    -D_GLIBCXX_USE_CXX11_ABI=$(TORCH_ABI) -DMK_MODULE_NAME=$(MK_MODULE_NAME) \
+    -I. -Iinclude -I$(MK_INCLUDE_DIR) $(PY_INC) $(PYBIND_INC) $(TORCH_INC) \
+    $(TORCH_LIB) $(TORCH_RPATH) $(PY_LDFLAGS) \
+    -ltorch_python -ltorch_cpu -ltorch_cuda -lc10 -lc10_cuda -lcuda
 
-.PHONY: all clean
-all: $(TARGETS)
+DEPS := Makefile $(MK_INCLUDE_DIR)/megakernel/sm80/mma_cpasync.cuh $(wildcard *.cu *.cuh ops/*.cu include/*.cuh include/*/*.cuh)
 
-define build_kernel
-.$(1).o: mk_$(1).cu $(COMMON_HEADERS)
-	$$(NVCC) $$(NVCCFLAGS) -DPI0_MK_MODULE=$(2) -MMD -MP -c $$< -o $$@
+.PHONY: all clean build-watchdog
 
-$(2)$$(EXT_SUFFIX): .$(1).o
-	$$(CXX) $$< $$(LDFLAGS) -o $$@
-endef
+all: $(TARGET)
 
-$(eval $(call build_kernel,siglip,$(SIGLIP_MODULE)))
-$(eval $(call build_kernel,gemma,$(GEMMA_MODULE)))
-$(eval $(call build_kernel,ae,$(AE_MODULE)))
+$(TARGET): $(SRC) $(DEPS)
+	$(NVCC) $(NVCCFLAGS) $(NVCCFLAGS_EXTRA) $(SRC) -o $@
 
 clean:
-	rm -f .siglip.o .siglip.d .gemma.o .gemma.d .ae.o .ae.d $(TARGETS)
+	rm -f $(MK_MODULE_NAME)*.so
 
--include .siglip.d .gemma.d .ae.d
+build-watchdog:
+	$(MAKE) -B NVCCFLAGS_EXTRA="$(NVCCFLAGS_EXTRA) -UNDEBUG" all

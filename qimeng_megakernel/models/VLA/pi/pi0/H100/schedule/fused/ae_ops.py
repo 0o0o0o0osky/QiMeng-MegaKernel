@@ -1,8 +1,4 @@
-"""Action-expert / flow-decoder fused torch references.
-
-Authoritative math from ``pyvm_to_megakernel/test_ae_ops.py``:
-  ``attn_ref`` (prefix+self mask), ``ae_layer_ref``, ``rope_ref``, multilayer stack.
-"""
+"""Action-expert / flow-decoder fused torch references (attention, RoPE, layer stack)."""
 from __future__ import annotations
 
 from typing import Any

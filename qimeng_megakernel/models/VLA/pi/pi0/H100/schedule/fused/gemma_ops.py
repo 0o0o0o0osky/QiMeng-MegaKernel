@@ -1,8 +1,4 @@
-"""Gemma encoder fused torch references (full layer / stack / MQA, no tiling).
-
-Authoritative math from ``pyvm_to_megakernel/test_gemma_ops.py``:
-  ``ref_mqa``, ``ref_gemma_layer``, ``_apply_rope_ref``, multi-layer stack.
-"""
+"""Gemma encoder fused torch references (full layer, multi-layer stack, MQA, and RoPE)."""
 from __future__ import annotations
 
 import torch

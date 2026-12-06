@@ -391,7 +391,7 @@ def schedule_siglip_patch(
     num_views: int,
     sm_count: int | None = None,
 ) -> list[Instruction]:
-    """Canonical checkpoint-backed patch projection phase (opcode 8)."""
+    """Checkpoint-backed patch projection phase (opcode 8)."""
     views = _exact_siglip_views(num_views)
     sms = C.sm_count if sm_count is None else _exact_positive_int("sm_count", sm_count)
     seq_len = C.siglip_seq_for(views)
@@ -409,7 +409,7 @@ def schedule_siglip_final_norm(
     dep: tuple[int, int, int],
     sm_count: int | None = None,
 ) -> list[Instruction]:
-    """Canonical post-tower LayerNorm phase (opcode 9)."""
+    """Post-tower LayerNorm phase (opcode 9)."""
     views = _exact_siglip_views(num_views)
     dependency = _exact_dependency("dep", dep)
     sms = C.sm_count if sm_count is None else _exact_positive_int("sm_count", sm_count)
@@ -436,7 +436,7 @@ def schedule_siglip_projector(
     dep: tuple[int, int, int],
     sm_count: int | None = None,
 ) -> list[Instruction]:
-    """Canonical vision-to-Gemma projector phase (opcode 10)."""
+    """Vision-to-Gemma projector phase (opcode 10)."""
     views = _exact_siglip_views(num_views)
     dependency = _exact_dependency("dep", dep)
     sms = C.sm_count if sm_count is None else _exact_positive_int("sm_count", sm_count)
@@ -1068,7 +1068,7 @@ def schedule_ae_flow(
     *,
     sm_count: int | None = None,
 ) -> list[Instruction]:
-    """Canonical 10-step Pi0 AE flow schedule, including action-head opcodes 11--14.
+    """10-step Pi0 AE flow schedule, including action-head opcodes 11--14.
 
     The complete instruction stream is constructed before launch. ``Bar`` must be
     zeroed exactly once before that launch; the slot-0 accounting is cumulative across

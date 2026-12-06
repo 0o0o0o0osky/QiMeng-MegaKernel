@@ -462,7 +462,7 @@ def schedule_siglip_patch(
     num_views: int,
     sm_count: int | None = None,
 ) -> list[Instruction]:
-    """Canonical checkpoint-backed patch projection phase (opcode 8)."""
+    """Checkpoint-backed patch projection phase (opcode 8)."""
     views = _exact_siglip_views(num_views)
     sms = C.siglip_queues if sm_count is None else _exact_positive_int("sm_count", sm_count)
     seq_len = C.siglip_seq_for(views)
@@ -480,7 +480,7 @@ def schedule_siglip_final_norm(
     dep: tuple[int, int, int],
     sm_count: int | None = None,
 ) -> list[Instruction]:
-    """Canonical post-tower LayerNorm phase (opcode 9)."""
+    """Post-tower LayerNorm phase (opcode 9)."""
     views = _exact_siglip_views(num_views)
     dependency = _exact_dependency("dep", dep)
     sms = C.siglip_queues if sm_count is None else _exact_positive_int("sm_count", sm_count)
@@ -507,7 +507,7 @@ def schedule_siglip_projector(
     dep: tuple[int, int, int],
     sm_count: int | None = None,
 ) -> list[Instruction]:
-    """Canonical vision-to-Gemma projector phase (opcode 10)."""
+    """Vision-to-Gemma projector phase (opcode 10)."""
     views = _exact_siglip_views(num_views)
     dependency = _exact_dependency("dep", dep)
     sms = C.siglip_queues if sm_count is None else _exact_positive_int("sm_count", sm_count)
@@ -691,10 +691,20 @@ def _dep(inst: Instruction, dep_layer: int, dep_row: int, dep_expected: int) -> 
 
 def pick_down_splits(seq_len: int, cap: int = GEMMA_DOWN_SPLITS_COMPILED) -> int:
     n = _ceil_div(seq_len, GEMMA_TILE_M) * (C.encoder_width // GEMMA_TILE_N)
-    s = max(1, min(cap, C.sm_count // n))
+    s = max(1, min(cap, _ceil_div(C.sm_count, n)))
     while s > 1 and (256 // s) % 4:
         s -= 1
     return s
+
+
+def unified_down_splits(seq_len: int) -> int:
+    splits = pick_down_splits(seq_len)
+    tiles = _ceil_div(seq_len, GEMMA_TILE_M) * (C.encoder_width // GEMMA_TILE_N)
+    # Compare waves in units of a quarter of the reduction dimension.
+    current_waves = _ceil_div(splits * tiles, C.sm_count) * (4 // splits)
+    if _ceil_div(4 * tiles, C.sm_count) < current_waves:
+        return 4
+    return splits
 
 
 def schedule_gemma_layer(
@@ -741,8 +751,7 @@ def schedule_gemma_layer(
     else:
         # Keep RMS normalization as an explicit phase at every layer boundary.
         # A folded "next RMS" epilogue would require different Down opcode
-        # semantics and scratch publication; neither the L2 graph nor this ABI
-        # promises one.
+        # semantics and scratch publication that this ABI does not assume.
         prev_row, prev_cnt = prev_down
         qkv_dep, qkv_sel = rmsn_attn(layer_idx - 1, prev_row, prev_cnt)
 
@@ -1236,7 +1245,7 @@ def schedule_ae_flow(
     *,
     sm_count: int | None = None,
 ) -> list[Instruction]:
-    """Canonical 10-step Pi0 AE flow schedule, including action-head opcodes 11--14.
+    """10-step Pi0 AE flow schedule, including action-head opcodes 11--14.
 
     The complete instruction stream is constructed before launch. ``Bar`` must be
     zeroed exactly once before that launch; the slot-0 accounting is cumulative across

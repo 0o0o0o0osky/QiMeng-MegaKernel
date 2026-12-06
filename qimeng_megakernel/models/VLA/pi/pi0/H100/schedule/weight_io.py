@@ -1,8 +1,7 @@
-"""Pi0 safetensors bridge for the H100 baseline verifier.
+"""Pi0 safetensors weight loader for H100.
 
 This module intentionally depends only on torch, safetensors, and the in-repo
-Llama Q/K interleave helper (no OpenPI import).  OpenPI is a development-only
-oracle isolated in the verifier's ``_openpi_runner``.
+Llama Q/K interleave helper (no OpenPI import).
 All linear matrices returned here are output-major ``[N, K]``.
 Gemma/AE Q/K rows are interleaved at load so ``apply_rope_interleaved`` matches
 HF ``rotate_half`` math.

@@ -168,7 +168,7 @@ if tuple(OPCODE_NAMES_SIGLIP) != _SIGLIP_OPCODE_SEQUENCE:
 
 
 def siglip_barrier_row(opcode: int) -> int:
-    """Return the validated canonical SigLIP barrier row for a local opcode."""
+    """Return the validated SigLIP barrier row for a local opcode."""
     return _contiguous_barrier_row(
         opcode, last_opcode=_SIGLIP_OPCODE_SEQUENCE[-1], namespace="SigLIP"
     )
@@ -566,7 +566,7 @@ if tuple(OPCODE_NAMES_GEMMA) != _GEMMA_OPCODE_SEQUENCE:
 
 
 def gemma_barrier_row(opcode: int) -> int:
-    """Return the validated canonical Gemma barrier row for a local opcode."""
+    """Return the validated Gemma barrier row for a local opcode."""
     return _contiguous_barrier_row(
         opcode, last_opcode=_GEMMA_OPCODE_SEQUENCE[-1], namespace="Gemma"
     )
@@ -595,7 +595,7 @@ if tuple(OPCODE_NAMES_AE) != _AE_OPCODE_SEQUENCE:
 
 
 def ae_barrier_row(opcode: int) -> int:
-    """Return the validated canonical AE barrier row for a local opcode."""
+    """Return the validated AE barrier row for a local opcode."""
     return _contiguous_barrier_row(
         opcode, last_opcode=_AE_OPCODE_SEQUENCE[-1], namespace="AE"
     )

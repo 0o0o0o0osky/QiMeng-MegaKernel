@@ -1,9 +1,10 @@
-"""The single public Pi0 H100 inference path: SigLIP -> Gemma -> Action Expert."""
+"""Single-launch Pi0 H100 inference path using a persistent MegaKernel."""
 from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import threading
 from typing import Any
@@ -11,27 +12,19 @@ from typing import Any
 import numpy as np
 import torch
 
-from .decode import (
-    DecodeSchedule,
-    build_decode_schedule,
-    decode_arguments,
-    materialize_decode,
-    model_actions,
-)
-from .prefill import (
-    PrefillSchedules,
-    build_prefill_schedules,
-    connect_projector,
-    gemma_arguments,
-    materialize_prefill,
-    siglip_arguments,
-)
+from .decode import model_actions
 from .preprocess import (
     Pi0H100TensorPack,
     build_checkpoint_tensor_pack,
+    materialize_ae_noise,
+    materialize_ae_state,
+    materialize_ae_time_biases,
     postprocess_actions,
     preprocess_observation,
+    unified_launch_arguments,
+    unified_tma_tensors,
 )
+from .schedule.instructions.unified_compiler import CompiledSchedule, compile_whole_model
 from .schedule.mk_kernel import load_kernel
 from .schedule.pi0_config import Pi0H100Config as C
 
@@ -43,8 +36,8 @@ GraphKey = tuple[int, int, int, str]
 class _GraphEntry:
     checkpoint: Path
     pack: Pi0H100TensorPack
-    prefill: PrefillSchedules
-    decode: DecodeSchedule
+    tma_table: torch.Tensor
+    schedule: CompiledSchedule
     images: torch.Tensor
     tokens: torch.Tensor
     state: torch.Tensor
@@ -52,8 +45,70 @@ class _GraphEntry:
     graph: torch.cuda.CUDAGraph
 
 
+def _rope(positions: torch.Tensor) -> torch.Tensor:
+    half = torch.arange(C.head_dim // 2, device=positions.device, dtype=torch.float32)
+    inv = C.rope_theta ** (-2.0 * half / C.head_dim)
+    angles = positions.float()[:, None] * inv[None]
+    result = torch.empty(positions.numel(), C.head_dim, device=positions.device, dtype=torch.bfloat16)
+    result[:, 0::2] = angles.cos().bfloat16()
+    result[:, 1::2] = angles.sin().bfloat16()
+    return result
+
+
+def _init_static_tables(pack: Pi0H100TensorPack) -> None:
+    """Populate request-invariant RoPE and AE flow-step time biases once per shape."""
+    device = pack.gemma.tensors["rope"].device
+    seq = C.encoder_seq_for(pack.num_views, pack.prompt_len)
+    gemma_rope = pack.gemma.tensors["rope"]
+    gemma_rope.zero_()
+    gemma_rope[0, 0, :seq].copy_(_rope(torch.arange(seq, device=device)))
+
+    ae_rope = pack.ae.tensors["rope"]
+    positions = torch.arange(pack.ae_layout["m_pad"], device=device) + pack.ae_layout["prefix_len"]
+    ae_rope.copy_(_rope(positions).reshape_as(ae_rope))
+
+    materialize_ae_time_biases(pack)
+
+
+def _materialize_unified(
+    pack: Pi0H100TensorPack,
+    images: torch.Tensor,
+    prompt_tokens: torch.Tensor,
+    state: torch.Tensor,
+    noise: torch.Tensor,
+) -> None:
+    """Prepare all per-request inputs in-place before the persistent kernel launch."""
+    # 1. Reset barrier bank (16 KiB)
+    pack.runtime_aux["unified_bar"].zero_()
+
+    # 2. SigLIP position embedding + HWC patch packing
+    pack.siglip.tensors["vision_x"].copy_(pack.runtime_aux["siglip_position_padded"])
+    patch = pack.siglip.tensors["patch_in"]
+    grid = images.view(pack.num_views, 16, 14, 16, 14, 3).permute(0, 1, 3, 2, 4, 5)
+    destination = patch[0, 0].as_strided(
+        (pack.num_views, 16, 16, 14, 14, 3),
+        (256 * 768, 16 * 768, 768, 42, 3, 1),
+    )
+    destination.copy_(grid)
+
+    # 3. Gemma prompt token embeddings (vision rows written directly by SigLIP projector!)
+    vision_rows = C.siglip_seq_for(pack.num_views)
+    seq = vision_rows + pack.prompt_len
+    encoder = pack.gemma.tensors["encoder_x"]
+    encoder[0, 0, vision_rows:seq].copy_(
+        pack.runtime_aux["encoder_token_embedding"].index_select(0, prompt_tokens)
+        * math.sqrt(C.encoder_width)
+    )
+    if seq < encoder.shape[2]:
+        encoder[0, 0, seq:].zero_()
+
+    # 4. AE state embedding + action noise
+    materialize_ae_state(pack, state)
+    materialize_ae_noise(pack, noise)
+
+
 class Pi0Inference:
-    """Own static buffers and replay one three-launch CUDA graph per shape key."""
+    """Own static buffers and replay a single-launch CUDA graph per shape key."""
 
     def __init__(
         self,
@@ -79,24 +134,18 @@ class Pi0Inference:
         self._kernel_dir = kernel_dir
         self._cache_size = graph_cache_size
         self._graphs: OrderedDict[GraphKey, _GraphEntry] = OrderedDict()
-        self._siglip_kernels = {
-            views: load_kernel(f"mk_siglip_view{views}", kernel_dir)
-            for views in C.VIEWS_CHOICES
-        }
-        self._gemma_kernel = load_kernel("mk_gemma", kernel_dir)
-        self._ae_kernel = load_kernel("mk_ae", kernel_dir)
+        self._kernel = load_kernel(directory=kernel_dir)
         self._lock = threading.Lock()
 
     def _launch(self, entry: _GraphEntry) -> None:
-        stream = torch.cuda.current_stream(self._device)
-        materialize_prefill(entry.pack, entry.images, entry.tokens)
-        self._siglip_kernels[entry.pack.num_views].mk(
-            *siglip_arguments(entry.pack, entry.prefill), stream=stream
+        _materialize_unified(
+            entry.pack, entry.images, entry.tokens, entry.state, entry.noise
         )
-        connect_projector(entry.pack)
-        self._gemma_kernel.mk(*gemma_arguments(entry.pack, entry.prefill), stream=stream)
-        materialize_decode(entry.pack, entry.state, entry.noise)
-        self._ae_kernel.mk(*decode_arguments(entry.pack, entry.decode), stream=stream)
+        self._kernel.mk(
+            *unified_launch_arguments(
+                entry.pack, entry.tma_table, entry.schedule.instructions
+            )
+        )
 
     def _build_entry(
         self,
@@ -114,11 +163,26 @@ class Pi0Inference:
             flow_steps=10,
             device=self._device,
         )
+        _init_static_tables(pack)
+        tma_table = self._kernel.build_tma_table(unified_tma_tensors(pack))
+        schedule = compile_whole_model(
+            num_views=views,
+            prompt_len=prompt_len,
+            chunk=chunk,
+            gemma_kv_stride=int(pack.gemma.tensors["k_cache"].shape[-2]),
+            ae_kv_stride=int(pack.ae.tensors["k_cache"].shape[-2]),
+            device=self._device,
+        )
+        if schedule.num_barriers > int(pack.runtime_aux["unified_bar"].numel()):
+            pack.runtime_aux["unified_bar"] = torch.zeros(
+                (schedule.num_barriers,), dtype=torch.int32, device=self._device
+            )
+
         entry = _GraphEntry(
             checkpoint=checkpoint,
             pack=pack,
-            prefill=build_prefill_schedules(pack),
-            decode=build_decode_schedule(pack),
+            tma_table=tma_table,
+            schedule=schedule,
             images=torch.zeros((views, 224, 224, 3), device=self._device),
             tokens=torch.zeros((prompt_len,), dtype=torch.int64, device=self._device),
             state=torch.zeros((C.action_dim,), device=self._device),

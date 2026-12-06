@@ -79,10 +79,10 @@ class Pi0H100Config:
     production_chunk = 10
     max_chunk_size = 50
 
-    # Config matrix axes used by multilayer verifiers
+    # Config matrix axes used by inference and multilayer verifiers
     VIEWS_CHOICES = (1, 2, 3)
-    INFERENCE_CHUNK_CHOICES = (20, 50)
-    CHUNK_CHOICES = (production_chunk, *INFERENCE_CHUNK_CHOICES)
+    INFERENCE_CHUNK_CHOICES = (production_chunk, 20, 50)
+    CHUNK_CHOICES = INFERENCE_CHUNK_CHOICES
 
     @classmethod
     def from_pi0(cls, cfg: Pi0Config | None = None) -> type["Pi0H100Config"]:

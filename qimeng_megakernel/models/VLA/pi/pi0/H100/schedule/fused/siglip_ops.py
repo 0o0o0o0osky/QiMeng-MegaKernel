@@ -1,9 +1,4 @@
-"""SigLIP So400m fused torch references (full layer / stack / ops, no tiling).
-
-Authoritative math extracted from verifier:
-  ``pyvm_to_megakernel/test_siglip_{layer,attn,gemm,stack}.py`` and
-  the stage comparisons.
-"""
+"""SigLIP So400m fused torch references (full layer, stack, attention, and GEMM ops)."""
 from __future__ import annotations
 
 import torch
